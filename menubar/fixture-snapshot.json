@@ -1,0 +1,714 @@
+{
+ "generated_at": "2026-12-13T17:54:52+08:00",
+ "generated_at_display": "2026-12-13 17:54:52 +08:00",
+ "timezone": "Asia/Taipei",
+ "agents": [
+  {
+   "agent": "cc",
+   "display": {
+    "name": "[Claude-Code] Anthropic",
+    "short": "Claude-Code",
+    "tag": "[Claude-Code] Anthropic"
+   },
+   "windows": [
+    {
+     "window_minutes": 300,
+     "label": "5h",
+     "used_percent": 21.0,
+     "expired": false,
+     "resets_at": "2026-12-13 21:39",
+     "resets_at_epoch": 1797169192,
+     "resets_in_minutes": 225,
+     "snapshot_at": "2026-12-13 17:54",
+     "est_full_usd": 33.07,
+     "history": [
+      [
+       1797151192,
+       0
+      ],
+      [
+       1797151513,
+       2
+      ],
+      [
+       1797151834,
+       3
+      ],
+      [
+       1797152156,
+       5
+      ],
+      [
+       1797152477,
+       4
+      ],
+      [
+       1797152799,
+       8
+      ],
+      [
+       1797153120,
+       11
+      ],
+      [
+       1797153442,
+       10
+      ],
+      [
+       1797153763,
+       13
+      ],
+      [
+       1797154084,
+       12
+      ],
+      [
+       1797154406,
+       15
+      ],
+      [
+       1797154727,
+       17
+      ],
+      [
+       1797155049,
+       16
+      ],
+      [
+       1797155370,
+       19
+      ],
+      [
+       1797155692,
+       21
+      ]
+     ],
+     "bucket": null
+    },
+    {
+     "window_minutes": 10080,
+     "label": "week",
+     "used_percent": 4.0,
+     "expired": false,
+     "resets_at": "2026-12-19 23:59",
+     "resets_at_epoch": 1797695992,
+     "resets_in_minutes": 9005,
+     "snapshot_at": "2026-12-13 17:54",
+     "est_full_usd": 303.93,
+     "history": [
+      [
+       1797091192,
+       0
+      ],
+      [
+       1797099254,
+       0.5
+      ],
+      [
+       1797107317,
+       1
+      ],
+      [
+       1797115379,
+       1.5
+      ],
+      [
+       1797123442,
+       2
+      ],
+      [
+       1797131504,
+       2.5
+      ],
+      [
+       1797139567,
+       3
+      ],
+      [
+       1797147629,
+       3.5
+      ],
+      [
+       1797155692,
+       4
+      ]
+     ],
+     "bucket": null
+    }
+   ]
+  },
+  {
+   "agent": "cx",
+   "display": {
+    "name": "[Codex] OpenAI",
+    "short": "Codex",
+    "tag": "[Codex] OpenAI"
+   },
+   "windows": [
+    {
+     "window_minutes": 300,
+     "label": "5h",
+     "used_percent": 1.0,
+     "expired": false,
+     "resets_at": "2026-12-13 18:59",
+     "resets_at_epoch": 1797159592,
+     "resets_in_minutes": 65,
+     "snapshot_at": "2026-12-13 17:54",
+     "est_full_usd": 1.53,
+     "history": [
+      [
+       1797141592,
+       0
+      ],
+      [
+       1797144412,
+       0.2
+      ],
+      [
+       1797147232,
+       0.4
+      ],
+      [
+       1797150052,
+       0.6
+      ],
+      [
+       1797152872,
+       0.8
+      ],
+      [
+       1797155692,
+       1
+      ]
+     ],
+     "bucket": null
+    },
+    {
+     "window_minutes": 10080,
+     "label": "week",
+     "used_percent": 10.0,
+     "expired": false,
+     "resets_at": "2026-12-19 12:29",
+     "resets_at_epoch": 1797654592,
+     "resets_in_minutes": 8315,
+     "snapshot_at": "2026-12-13 17:54",
+     "est_full_usd": 32.65,
+     "history": [
+      [
+       1797049792,
+       0
+      ],
+      [
+       1797067442,
+       2
+      ],
+      [
+       1797085092,
+       3
+      ],
+      [
+       1797102742,
+       5
+      ],
+      [
+       1797120392,
+       6
+      ],
+      [
+       1797138042,
+       8
+      ],
+      [
+       1797155692,
+       10
+      ]
+     ],
+     "bucket": null
+    }
+   ]
+  },
+  {
+   "agent": "gm",
+   "display": {
+    "name": "[Antigravity] Google",
+    "short": "Antigravity",
+    "tag": "[Antigravity] Google"
+   },
+   "windows": [
+    {
+     "window_minutes": 300,
+     "label": "gemini-5h",
+     "bucket": "gemini-5h",
+     "used_percent": 5.1,
+     "expired": false,
+     "resets_at": "2026-12-14 02:29",
+     "resets_at_epoch": 1797186596,
+     "resets_in_minutes": 275,
+     "snapshot_at": "2026-12-13 17:54",
+     "est_full_usd": null,
+     "history": [
+      [
+       1797151192,
+       2.0
+      ],
+      [
+       1797155692,
+       5.1
+      ]
+     ]
+    },
+    {
+     "window_minutes": 10080,
+     "label": "gemini-weekly",
+     "bucket": "gemini-weekly",
+     "used_percent": 5.0,
+     "expired": false,
+     "resets_at": "2026-12-20 07:31",
+     "resets_at_epoch": 1797723063,
+     "resets_in_minutes": 9216,
+     "snapshot_at": "2026-12-13 17:54",
+     "est_full_usd": null,
+     "history": [
+      [
+       1797151192,
+       4.0
+      ],
+      [
+       1797155692,
+       5.0
+      ]
+     ]
+    },
+    {
+     "window_minutes": 300,
+     "label": "3p-5h",
+     "bucket": "3p-5h",
+     "used_percent": 0.0,
+     "expired": false,
+     "resets_at": "-",
+     "resets_at_epoch": null,
+     "resets_in_minutes": null,
+     "snapshot_at": "2026-12-13 17:54",
+     "est_full_usd": null,
+     "history": [
+      [
+       1797155692,
+       0.0
+      ]
+     ]
+    },
+    {
+     "window_minutes": 10080,
+     "label": "3p-weekly",
+     "bucket": "3p-weekly",
+     "used_percent": 0.0,
+     "expired": false,
+     "resets_at": "-",
+     "resets_at_epoch": null,
+     "resets_in_minutes": null,
+     "snapshot_at": "2026-12-13 17:54",
+     "est_full_usd": null,
+     "history": [
+      [
+       1797155692,
+       0.0
+      ]
+     ]
+    }
+   ]
+  }
+ ],
+ "models_7d": [
+  {
+   "agent": "cc",
+   "model": "claude-opus-5-5",
+   "tokens": 443676400,
+   "output": 2218382,
+   "usd": 195.39,
+   "unknown_tokens": 0,
+   "provider": "anthropic"
+  },
+  {
+   "agent": "cx",
+   "model": "gpt-6.3-astra",
+   "tokens": 1730535,
+   "output": 8652,
+   "usd": 1.89,
+   "unknown_tokens": 0,
+   "provider": "openai"
+  },
+  {
+   "agent": "cx",
+   "model": "gpt-6-astra",
+   "tokens": 397657,
+   "output": 1988,
+   "usd": 1.03,
+   "unknown_tokens": 0,
+   "provider": "openai"
+  },
+  {
+   "agent": "cx",
+   "model": "gpt-6-luna",
+   "tokens": 24698141,
+   "output": 123490,
+   "usd": 0.38,
+   "unknown_tokens": 0,
+   "provider": "openai"
+  },
+  {
+   "agent": "cc",
+   "model": "claude-sonnet-5-5",
+   "tokens": 399537,
+   "output": 1997,
+   "usd": 0.22,
+   "unknown_tokens": 0,
+   "provider": "anthropic"
+  },
+  {
+   "agent": "gm",
+   "model": "gemini-4-hydrogen",
+   "tokens": 397980,
+   "output": 8956,
+   "usd": 0.1784,
+   "unknown_tokens": 0,
+   "provider": "google"
+  },
+  {
+   "agent": "cc",
+   "model": "claude-haiku-5-5",
+   "tokens": 650535,
+   "output": 3252,
+   "usd": 0.07,
+   "unknown_tokens": 0,
+   "provider": "anthropic"
+  },
+  {
+   "agent": "cx",
+   "model": "qwen4-35b-a3b-ud-iq4_xs",
+   "tokens": 466371,
+   "output": 2331,
+   "usd": null,
+   "unknown_tokens": 466371,
+   "provider": "strata"
+  }
+ ],
+ "usd_7d": 199.16,
+ "models_today": [
+  {
+   "agent": "cc",
+   "model": "claude-opus-5-5",
+   "tokens": 443676400,
+   "output": 2218382,
+   "usd": 195.39,
+   "unknown_tokens": 0,
+   "provider": "anthropic"
+  },
+  {
+   "agent": "cx",
+   "model": "gpt-6.3-astra",
+   "tokens": 1730535,
+   "output": 8652,
+   "usd": 1.89,
+   "unknown_tokens": 0,
+   "provider": "openai"
+  },
+  {
+   "agent": "cx",
+   "model": "gpt-6-astra",
+   "tokens": 397657,
+   "output": 1988,
+   "usd": 1.03,
+   "unknown_tokens": 0,
+   "provider": "openai"
+  },
+  {
+   "agent": "cx",
+   "model": "gpt-6-luna",
+   "tokens": 24698141,
+   "output": 123490,
+   "usd": 0.38,
+   "unknown_tokens": 0,
+   "provider": "openai"
+  }
+ ],
+ "usd_today": 37.12,
+ "tickets": [
+  {
+   "ticket": "AGENTS-377",
+   "agent": "cc",
+   "provider": "anthropic",
+   "model": "claude-haiku-5-5",
+   "effort": "low",
+   "tokens": 167529,
+   "output": 837,
+   "usd": 0.01,
+   "unknown_tokens": 0,
+   "week_pct": 0.0033
+  },
+  {
+   "ticket": "AGENTS-377",
+   "agent": "cc",
+   "provider": "anthropic",
+   "model": "claude-opus-5-5",
+   "effort": "low",
+   "tokens": 2377423,
+   "output": 11887,
+   "usd": 2.49,
+   "unknown_tokens": 0,
+   "week_pct": 0.8193
+  },
+  {
+   "ticket": "AGENTS-377",
+   "agent": "cx",
+   "provider": "openai",
+   "model": "gpt-6.3-astra",
+   "effort": "low",
+   "tokens": 228170,
+   "output": 1140,
+   "usd": 0.46,
+   "unknown_tokens": 0,
+   "week_pct": 1.4089
+  },
+  {
+   "ticket": "AGENTS-379",
+   "agent": "cx",
+   "provider": "openai",
+   "model": "gpt-6-luna",
+   "effort": "low",
+   "tokens": 14170138,
+   "output": 70850,
+   "usd": 0.19,
+   "unknown_tokens": 0,
+   "week_pct": 0.5819
+  },
+  {
+   "ticket": "AGENTS-379",
+   "agent": "cx",
+   "provider": "openai",
+   "model": "gpt-6-luna",
+   "effort": "medium",
+   "tokens": 10035074,
+   "output": 50175,
+   "usd": 0.17,
+   "unknown_tokens": 0,
+   "week_pct": 0.5207
+  },
+  {
+   "ticket": "AGENTS-379",
+   "agent": "cx",
+   "provider": "openai",
+   "model": "gpt-6.3-astra",
+   "effort": "low",
+   "tokens": 1502365,
+   "output": 7511,
+   "usd": 1.43,
+   "unknown_tokens": 0,
+   "week_pct": 4.3798
+  },
+  {
+   "ticket": "AGENTS-379",
+   "agent": "cx",
+   "provider": "strata",
+   "model": "qwen4-35b-a3b-ud-iq4_xs",
+   "effort": "low",
+   "tokens": 359257,
+   "output": 1796,
+   "usd": null,
+   "unknown_tokens": 359257,
+   "week_pct": null
+  },
+  {
+   "ticket": "AGENTS-381",
+   "agent": "cc",
+   "provider": "anthropic",
+   "model": "claude-opus-5-5",
+   "effort": "high",
+   "tokens": 1718660,
+   "output": 8593,
+   "usd": 1.46,
+   "unknown_tokens": 0,
+   "week_pct": 0.4804
+  },
+  {
+   "ticket": "AGENTS-381",
+   "agent": "cx",
+   "provider": "openai",
+   "model": "gpt-6-luna",
+   "effort": "unknown",
+   "tokens": 492929,
+   "output": 2464,
+   "usd": 0.02,
+   "unknown_tokens": 0,
+   "week_pct": 0.0613
+  },
+  {
+   "ticket": "AGENTS-382",
+   "agent": "cc",
+   "provider": "anthropic",
+   "model": "claude-sonnet-5-5",
+   "effort": "medium",
+   "tokens": 210400,
+   "output": 1052,
+   "usd": 0.12,
+   "unknown_tokens": 0,
+   "week_pct": 0.0395
+  },
+  {
+   "ticket": "AGENTS-383",
+   "agent": "gm",
+   "provider": "google",
+   "model": "gemini-4-hydrogen",
+   "effort": "low",
+   "tokens": 397980,
+   "output": 8956,
+   "usd": 0.1784,
+   "unknown_tokens": 0,
+   "week_pct": null
+  }
+ ],
+ "ticket_totals": [
+  {
+   "ticket": "AGENTS-377",
+   "tokens": 2773122,
+   "usd": 2.96,
+   "week_pct": 2.2315
+  },
+  {
+   "ticket": "AGENTS-379",
+   "tokens": 26066834,
+   "usd": 1.79,
+   "week_pct": 5.4824
+  },
+  {
+   "ticket": "AGENTS-381",
+   "tokens": 2211589,
+   "usd": 1.48,
+   "week_pct": 0.5417
+  },
+  {
+   "ticket": "AGENTS-383",
+   "tokens": 397980,
+   "usd": 0.1784,
+   "week_pct": null
+  },
+  {
+   "ticket": "AGENTS-382",
+   "tokens": 210400,
+   "usd": 0.12,
+   "week_pct": 0.0395
+  }
+ ],
+ "ticket_totals_7d": [
+  {
+   "ticket": "AGENTS-377",
+   "tokens": 2960000,
+   "usd": 2.96,
+   "week_pct": 2.2315
+  },
+  {
+   "ticket": "AGENTS-379",
+   "tokens": 1790000,
+   "usd": 1.79,
+   "week_pct": 5.4824
+  },
+  {
+   "ticket": "AGENTS-381",
+   "tokens": 1480000,
+   "usd": 1.48,
+   "week_pct": 0.5417
+  },
+  {
+   "ticket": "AGENTS-384",
+   "tokens": 1220000,
+   "usd": 1.22,
+   "week_pct": 0.9
+  },
+  {
+   "ticket": "AGENTS-385",
+   "tokens": 840000,
+   "usd": 0.84,
+   "week_pct": null
+  },
+  {
+   "ticket": "AGENTS-386",
+   "tokens": 310000,
+   "usd": 0.31,
+   "week_pct": 0.12
+  },
+  {
+   "ticket": "AGENTS-383",
+   "tokens": 178400,
+   "usd": 0.1784,
+   "week_pct": null
+  },
+  {
+   "ticket": "AGENTS-387",
+   "tokens": 120000,
+   "usd": 0.12,
+   "week_pct": 0.0395
+  },
+  {
+   "ticket": "AGENTS-388",
+   "tokens": 50000,
+   "usd": 0.05,
+   "week_pct": 0.02
+  },
+  {
+   "ticket": "AGENTS-389",
+   "tokens": 10000,
+   "usd": 0.01,
+   "week_pct": null
+  }
+ ],
+ "unassigned_usd_7d": 190.2016,
+ "sessions_7d_unassigned": [
+  {
+   "agent": "cc",
+   "session_id": "a1b2c3d4",
+   "title": "重構 watchdog 下拉選單並補上 session 標題與堆疊長條圖，順便處理 gm 週額度估算",
+   "usd": 74.31,
+   "tokens": 31200000
+  },
+  {
+   "agent": "cx",
+   "session_id": "e5f6a7b8",
+   "title": "Investigate flaky integration tests in the payments service after the dependency bump",
+   "usd": 52.4,
+   "tokens": 18400000
+  },
+  {
+   "agent": "cc",
+   "session_id": "c9d0e1f2",
+   "title": "cc c9d0e1f2",
+   "usd": 31.2,
+   "tokens": 9100000
+  },
+  {
+   "agent": "gm",
+   "session_id": "0a1b2c3d",
+   "title": "Antigravity: summarize the quarterly infra cost report and propose savings",
+   "usd": 19.6,
+   "tokens": 6200000
+  },
+  {
+   "agent": "cx",
+   "session_id": "3e4f5a6b",
+   "title": "fix typo",
+   "usd": 8.5,
+   "tokens": 2100000
+  },
+  {
+   "agent": "cc",
+   "session_id": "7c8d9e0f",
+   "title": "整理 specs 與 BDD，確認 12,000 字元上限",
+   "usd": 4.1916,
+   "tokens": 900000
+  }
+ ],
+ "usd_by_agent_7d": {
+  "cc": 103.5632,
+  "cx": 53.7732,
+  "gm": 27.8824,
+  "other": 13.9412
+ }
+}

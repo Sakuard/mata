@@ -1,0 +1,903 @@
+"""AGENTS-377 BDD tests. Fixtures only, temp dirs only."""
+import io
+import json
+import subprocess
+import os
+import sqlite3
+import stat
+import sys
+import tempfile
+import unittest
+from unittest import mock
+from contextlib import redirect_stdout
+from datetime import datetime, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import watchdog  # noqa: E402
+
+
+def cc_line(mid, rid, out, model="claude-x", ts="2026-12-10T01:00:00.000Z",
+            cwd="/w", sid="s1", each=0):
+    return json.dumps({
+        "type": "assistant", "timestamp": ts, "sessionId": sid, "cwd": cwd,
+        "gitBranch": "main", "requestId": rid,
+        "message": {"id": mid, "model": model, "usage": {
+            "input_tokens": each, "cache_read_input_tokens": each,
+            "cache_creation_input_tokens": 2 * each,
+            "cache_creation": {"ephemeral_5m_input_tokens": each,
+                               "ephemeral_1h_input_tokens": each},
+            "output_tokens": out}}}) + "\n"
+
+
+def cx_meta(sid="x1", cwd="/w", ts="2026-12-10T00:00:00.000Z", provider=None):
+    p = {"id": sid, "cwd": cwd, "timestamp": ts}
+    if provider:
+        p["model_provider"] = provider
+    return json.dumps({"timestamp": ts, "type": "session_meta", "payload": p}) + "\n"
+
+
+def cx_turn(model="gpt-test", ts="2026-12-10T00:00:01.000Z", effort=None):
+    p = {"model": model}
+    if effort:
+        p["effort"] = effort
+    return json.dumps({"timestamp": ts, "type": "turn_context", "payload": p}) + "\n"
+
+
+def cx_tc(total, last=100, ts="2026-12-10T00:00:02.000Z", rl=None, inp=None, cached=0, out=0):
+    inp = total if inp is None else inp
+    tu = {"input_tokens": inp, "cached_input_tokens": cached, "output_tokens": out,
+          "reasoning_output_tokens": 0, "total_tokens": total}
+    lu = {"input_tokens": last, "cached_input_tokens": 0, "output_tokens": 0,
+          "reasoning_output_tokens": 0, "total_tokens": last}
+    return json.dumps({"timestamp": ts, "type": "event_msg", "payload": {
+        "type": "token_count", "info": {"total_token_usage": tu, "last_token_usage": lu},
+        "rate_limits": rl}}) + "\n"
+
+
+def pb_v(n):
+    out = b""
+    while True:
+        b, n = n & 0x7F, n >> 7
+        out += bytes([b | (0x80 if n else 0)])
+        if not n:
+            return out
+
+
+def pb(f, v):
+    """One protobuf field: int -> varint, bytes/str -> length-delimited."""
+    if isinstance(v, int):
+        return pb_v(f << 3) + pb_v(v)
+    v = v.encode() if isinstance(v, str) else v
+    return pb_v(f << 3 | 2) + pb_v(len(v)) + v
+
+
+def gm_tok(inp, cached, out, think):
+    return pb(2, inp) + pb(3, out + think) + (pb(5, cached) if cached else b"") \
+        + pb(9, out) + pb(10, think)
+
+
+def gm_gen(tok, model="gemini-4-hydrogen", name="Gemini 4 Hydrogen (Low)"):
+    return pb(1, pb(4, tok) + pb(19, model) + (pb(21, name) if name is not None else b""))
+
+
+def gm_step(ts, tok=None):
+    return pb(1, pb(1, ts) + pb(2, 500000000)) + (pb(9, tok) if tok else b"")
+
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+        self.cc = os.path.join(self.d, "claude", "projects", "p")
+        self.cx = os.path.join(self.d, "codex", "sessions", "2026", "12")
+        os.makedirs(self.cc)
+        os.makedirs(self.cx)
+        self.db = os.path.join(self.d, "usage.db")
+        self.pricing = os.path.join(self.d, "pricing.json")
+        with open(self.pricing, "w") as f:
+            json.dump({}, f)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, path, text, mode="w"):
+        with open(path, mode) as f:
+            f.write(text)
+
+    def collect(self):
+        conn = watchdog.connect(self.db)
+        watchdog.collect(conn, os.path.join(self.d, "claude", "projects"),
+                         os.path.join(self.d, "codex", "sessions"),
+                         gm_root=os.path.join(self.d, "gemini"))
+        return conn
+
+    def report(self, *extra):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            watchdog.main(["--db", self.db, "report", "--pricing", self.pricing,
+                           "--since", "2026-01-01", "--until", "2027-01-01", *extra])
+        return buf.getvalue()
+
+
+class BDD(Base):
+    def test_AGENTS_377_S1_cc_dedupe(self):
+        self.write(os.path.join(self.cc, "a.jsonl"),
+                   cc_line("m1", "r1", 40) + cc_line("m1", "r1", 50))
+        conn = self.collect()
+        rows = conn.execute("SELECT output FROM usage WHERE event_key=?",
+                            ("cc|m1|r1",)).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], 50)
+
+    def test_AGENTS_377_S2_cc_synthetic_excluded(self):
+        self.write(os.path.join(self.cc, "a.jsonl"),
+                   cc_line("m1", "r1", 99, model="<synthetic>", each=5))
+        conn = self.collect()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM usage").fetchone()[0], 0)
+
+    def _cx_total(self, totals):
+        text = cx_meta() + cx_turn()
+        for i, t in enumerate(totals):
+            text += cx_tc(t, last=100, ts="2026-12-10T00:00:%02d.000Z" % (10 + i))
+        self.write(os.path.join(self.cx, "r.jsonl"), text)
+        conn = self.collect()
+        return conn
+
+    def test_AGENTS_377_S3_cx_cumulative_delta(self):
+        conn = self._cx_total([100, 250, 250, 400])
+        total = conn.execute("SELECT SUM(total) FROM usage WHERE session_id='x1'").fetchone()[0]
+        self.assertEqual(total, 400)
+
+    def test_AGENTS_377_S4_cx_rebaseline(self):
+        conn = self._cx_total([100, 300, 50, 80])
+        total = conn.execute("SELECT SUM(total) FROM usage WHERE session_id='x1'").fetchone()[0]
+        self.assertEqual(total, 330)
+        neg = conn.execute("SELECT COUNT(*) FROM usage WHERE total<0 OR input<0 OR output<0 "
+                           "OR cache_read<0").fetchone()[0]
+        self.assertEqual(neg, 0)
+
+    def test_AGENTS_377_S5_incremental(self):
+        p = os.path.join(self.cc, "a.jsonl")
+        self.write(p, cc_line("m1", "r1", 10))
+        self.collect()
+        partial = cc_line("m3", "r3", 30)
+        self.write(p, cc_line("m2", "r2", 20) + partial[:25], "a")
+        self.collect()
+        conn = self.collect()
+        q = "SELECT COUNT(*) FROM usage WHERE event_key=?"
+        self.assertEqual(conn.execute(q, ("cc|m2|r2",)).fetchone()[0], 1)
+        self.assertEqual(conn.execute("SELECT SUM(output) FROM usage").fetchone()[0], 30)
+        self.assertEqual(conn.execute(q, ("cc|m3|r3",)).fetchone()[0], 0)
+        self.write(p, partial[25:], "a")
+        conn = self.collect()
+        self.assertEqual(conn.execute(q, ("cc|m3|r3",)).fetchone()[0], 1)
+        self.assertEqual(conn.execute("SELECT SUM(output) FROM usage").fetchone()[0], 60)
+
+    def test_AGENTS_377_S6_api_equivalent_cost(self):
+        price = {"M": {"input": 3, "cache_write_5m": 3.75, "cache_write_1h": 6,
+                       "cache_read": 0.3, "output": 15}}
+        row = {"model": "M", "input": 10**6, "cache_write_5m": 10**6,
+               "cache_write_1h": 10**6, "cache_read": 10**6, "output": 10**6}
+        self.assertAlmostEqual(watchdog.cost(row, price), 28.05, places=9)
+
+    def test_AGENTS_377_S7_unknown_price(self):
+        with open(self.pricing, "w") as f:
+            json.dump({"claude-x": {"input": 1, "cache_write_5m": 1, "cache_write_1h": 1,
+                                    "cache_read": 1, "output": 1}}, f)
+        self.write(os.path.join(self.cc, "a.jsonl"), cc_line("m1", "r1", 10**6))
+        text = cx_meta() + cx_turn(model="gpt-noprice") + cx_tc(777777)
+        self.write(os.path.join(self.cx, "r.jsonl"), text)
+        self.collect()
+        out = self.report()
+        line = [l for l in out.splitlines() if "gpt-noprice" in l][0]
+        self.assertIn("777,777", line)
+        self.assertIn("unknown", line)
+        total = [l for l in out.splitlines() if l.startswith("TOTAL")][0]
+        self.assertIn("1.00", total)
+
+    def test_AGENTS_377_S8_capacity_estimate(self):
+        with open(self.pricing, "w") as f:
+            json.dump({"gpt-test": {"input": 5, "cache_read": 0, "output": 0}}, f)
+        rl = lambda p: {"primary": {"used_percent": p, "window_minutes": 300,
+                                    "resets_at": 1999999999}, "plan_type": "pro"}
+        text = (cx_meta() + cx_turn()
+                + cx_tc(0, ts="2026-12-10T00:00:10.000Z", rl=rl(10))
+                + cx_tc(10**6, ts="2026-12-10T00:01:00.000Z", rl=rl(20)))
+        self.write(os.path.join(self.cx, "r.jsonl"), text)
+        self.collect()
+        out = self.report()
+        line = [l for l in out.splitlines() if l.startswith("cx") and "300" in l
+                and "1999999999" not in l and "%" in l][0]
+        self.assertIn("50.00", line)
+
+    def test_AGENTS_377_S9_statusline_tap(self):
+        fake = os.path.join(self.d, "fake.sh")
+        self.write(fake, "#!/bin/sh\ncat\n")
+        os.chmod(fake, 0o755)
+        log = os.path.join(self.d, "tap.log")
+        data = json.dumps({"model": {"id": "m"},
+                           "rate_limits": {"five_hour": {"used_percentage": 42,
+                                                         "resets_at": 1}}})
+        out = watchdog.tap(data.encode(), [fake], log)
+        self.assertEqual(out, data.encode())
+        lines = open(log).read().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("42", lines[0])
+        self.assertIn('"ts"', lines[0])
+        plain = json.dumps({"model": {"id": "m"}}).encode()
+        self.assertEqual(watchdog.tap(plain, [fake], log), plain)
+        self.assertEqual(len(open(log).read().splitlines()), 1)
+        bad = os.path.join(self.d, "ro")
+        os.makedirs(bad)
+        os.chmod(bad, stat.S_IRUSR | stat.S_IXUSR)
+        try:
+            self.assertEqual(watchdog.tap(data.encode(), [fake],
+                                          os.path.join(bad, "x", "tap.log")), data.encode())
+        finally:
+            os.chmod(bad, 0o755)
+
+    def test_AGENTS_377_S10_ticket_mapping(self):
+        D = "/proj/D"
+        self.write(os.path.join(self.cx, "a.jsonl"),
+                   cx_meta("before", D, "2026-12-10T00:00:00.000Z") + cx_turn()
+                   + cx_tc(111, ts="2026-12-10T00:00:05.000Z"))
+        self.write(os.path.join(self.cx, "b.jsonl"),
+                   cx_meta("after", D, "2026-12-10T02:00:00.000Z") + cx_turn()
+                   + cx_tc(222, ts="2026-12-10T02:00:05.000Z"))
+        self.collect()
+        watchdog.main(["--db", self.db, "record-dispatch", "--ticket", "AGENTS-379",
+                       "--agent", "cx", "--model", "gpt-test", "--label", "t",
+                       "--cwd", D, "--started-at", "2026-12-10T01:00:00Z"])
+        conn = watchdog.connect(self.db)
+        att = watchdog.attribute(conn)
+        self.assertEqual(att.get(("cx", "after")), "AGENTS-379")
+        self.assertNotIn(("cx", "before"), att)
+        out = self.report()
+        line = [l for l in out.splitlines() if l.startswith("AGENTS-379")][0]
+        self.assertIn("222", line)
+        self.assertNotIn("333", line)
+
+    def test_AGENTS_377_S11_migration(self):
+        import sqlite3
+        old = sqlite3.connect(self.db)
+        old.executescript(
+            "CREATE TABLE usage(event_key TEXT PRIMARY KEY, agent TEXT, session_id TEXT,"
+            " model TEXT, ts REAL, cwd TEXT, branch TEXT, input INTEGER, cache_write_5m INTEGER,"
+            " cache_write_1h INTEGER, cache_read INTEGER, output INTEGER, total INTEGER);"
+            "CREATE TABLE dispatch(id INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT,"
+            " agent TEXT, model TEXT, label TEXT, cwd TEXT, started_at REAL);"
+            "INSERT INTO usage VALUES('cc|a|b','cc','s','m',1,'/w','main',1,0,0,0,2,3);")
+        old.commit()
+        old.close()
+        conn = watchdog.connect(self.db)
+        cols = lambda t: {r[1] for r in conn.execute("PRAGMA table_info(%s)" % t)}
+        self.assertTrue({"provider", "effort"} <= cols("usage"))
+        self.assertTrue({"provider", "effort"} <= cols("dispatch"))
+        self.assertEqual(conn.execute("SELECT total FROM usage").fetchone()[0], 3)
+        watchdog.connect(self.db)  # second run is a no-op
+        watchdog.main(["--db", self.db, "record-dispatch", "--ticket", "T-1", "--agent", "cc",
+                       "--model", "m", "--label", "l", "--cwd", "/w", "--provider",
+                       "anthropic", "--effort", "low"])
+        self.assertEqual(conn.execute("SELECT provider, effort FROM dispatch").fetchone(),
+                         ("anthropic", "low"))
+
+    def test_AGENTS_377_S12_cx_provider_effort_per_event(self):
+        text = (cx_meta(provider="strata") + cx_turn(effort="low")
+                + cx_tc(100, ts="2026-12-10T00:00:02.000Z")
+                + cx_turn(effort="medium", ts="2026-12-10T00:00:03.000Z")
+                + cx_tc(300, ts="2026-12-10T00:00:04.000Z"))
+        self.write(os.path.join(self.cx, "r.jsonl"), text)
+        conn = self.collect()
+        rows = conn.execute("SELECT provider, effort, total FROM usage ORDER BY ts").fetchall()
+        self.assertEqual(rows, [("strata", "low", 100), ("strata", "medium", 200)])
+
+    def test_AGENTS_377_S13_backfill(self):
+        p = os.path.join(self.cx, "r.jsonl")
+        self.write(p, cx_meta(provider="openai") + cx_turn(effort="low") + cx_tc(100))
+        conn = self.collect()
+        conn.execute("UPDATE usage SET provider=NULL, effort=NULL")
+        conn.execute("INSERT INTO usage(event_key, agent, total) VALUES('cx|/gone.jsonl|0',"
+                     "'cx', 5)")
+        conn.commit()
+        conn = self.collect()
+        got = dict(conn.execute("SELECT event_key, provider || '/' || effort FROM usage"))
+        self.assertEqual(got["cx|/gone.jsonl|0"], "unknown/unknown")
+        self.assertEqual([v for k, v in got.items() if k != "cx|/gone.jsonl|0"], ["openai/low"])
+
+    def test_AGENTS_377_S14_ticket_grouping(self):
+        D = "/proj/D"
+        self.write(os.path.join(self.cx, "a.jsonl"),
+                   cx_meta("x", D, "2026-12-10T02:00:00.000Z", provider="openai")
+                   + cx_turn(effort="low") + cx_tc(100, ts="2026-12-10T02:00:05.000Z")
+                   + cx_turn(effort="medium") + cx_tc(300, ts="2026-12-10T02:00:06.000Z"))
+        self.write(os.path.join(self.cc, "a.jsonl"),
+                   cc_line("m1", "r1", 7, cwd=D, ts="2026-12-10T02:00:00.000Z"))
+        self.collect()
+        for ag in ("cx", "cc"):
+            args = ["--db", self.db, "record-dispatch", "--ticket", "T-9", "--agent", ag,
+                    "--model", "m", "--label", "l", "--cwd", D,
+                    "--started-at", "2026-12-10T01:00:00Z"]
+            watchdog.main(args + (["--effort", "high"] if ag == "cc" else []))
+        lines = [l.split() for l in self.report().split("(c)")[1].splitlines()
+                 if l.startswith("T-9")]
+        self.assertIn(["T-9", "cc", "anthropic", "claude-x", "high", "7", "7", "unknown", "—"], lines)
+        self.assertIn(["T-9", "cx", "openai", "gpt-test", "low", "100", "0", "unknown", "—"], lines)
+        self.assertIn(["T-9", "cx", "openai", "gpt-test", "medium", "200", "0", "unknown", "—"],
+                      lines)
+        self.assertEqual(lines[-1][:3], ["T-9", "TOTAL", "307"])
+
+    def test_AGENTS_377_S15_week_only_agent(self):
+        rl = lambda p, ts: {"primary": {"used_percent": p, "window_minutes": 10080,
+                                        "resets_at": 1999999999}, "plan_type": "x"}
+        self.write(os.path.join(self.cx, "r.jsonl"), cx_meta() + cx_turn()
+                   + cx_tc(10, ts="2026-12-10T00:00:10.000Z", rl=rl(5, 0))
+                   + cx_tc(20, ts="2026-12-10T00:00:20.000Z", rl=rl(7, 0)))
+        conn = self.collect()
+        snap = watchdog.snapshot(conn, {}, now=1797000000)
+        cx = [a for a in snap["agents"] if a["agent"] == "cx"][0]
+        self.assertEqual([w["window_minutes"] for w in cx["windows"]], [10080])
+        self.assertEqual(cx["windows"][0]["label"], "week")
+        out = self.report()
+        self.assertNotIn("300m", out)
+        self.assertIn("10080m", out)
+        text = watchdog.frame_text(watchdog.top_frame(snap, "7d", 160, 45))
+        self.assertIn("week [", text)
+        self.assertNotIn("5h   [", text)
+
+    def test_AGENTS_377_S16_snapshot_json_shape(self):
+        self.write(os.path.join(self.cx, "r.jsonl"),
+                   cx_meta(provider="openai") + cx_turn(effort="low") + cx_tc(100))
+        self.collect()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            watchdog.main(["--db", self.db, "snapshot", "--json", "--no-collect",
+                           "--pricing", self.pricing])
+        d = json.loads(buf.getvalue())
+        self.assertTrue({"generated_at", "agents", "models_7d", "usd_7d", "models_today",
+                         "usd_today", "tickets", "ticket_totals", "ticket_totals_7d",
+                         "unassigned_usd_7d"} <= set(d))
+        for t in d["tickets"]:
+            self.assertEqual(set(t), {"ticket", "agent", "provider", "model", "effort",
+                                      "tokens", "output", "usd", "unknown_tokens"})
+        self.assertIn("generated_at_display", d)
+        for a in d["agents"]:
+            self.assertEqual(set(a["display"]), {"name", "short", "tag"})
+            for w in a["windows"]:
+                self.assertIn("history", w)
+        for m in d["models_7d"]:
+            self.assertIn("provider", m)
+
+    def test_AGENTS_377_S17_top_colours_and_truncation(self):
+        self.assertEqual([watchdog.color_for(p) for p in (50, 50.1, 80, 81)], [1, 2, 2, 3])
+        snap = {"generated_at": "now", "agents": [{"agent": "cc", "windows": [
+            {"label": "5h", "used_percent": 90, "resets_in_minutes": 61,
+             "est_full_usd": None}]}], "models_7d": [], "usd_7d": 0,
+            "models_today": [], "usd_today": 0, "tickets": []}
+        lines = watchdog.top_lines(snap, "today")
+        q = [l for l in lines if "5h" in l[0]][0]
+        self.assertEqual(q[1], 3)
+        self.assertIn("1h 01m", q[0])
+        self.assertIn("TODAY", "".join(t for t, _ in lines))
+
+    def test_AGENTS_377_S18_window_history(self):
+        rl = lambda p, r: {"primary": {"used_percent": p, "window_minutes": 300,
+                                       "resets_at": r}, "plan_type": "x"}
+        self.write(os.path.join(self.cx, "r.jsonl"), cx_meta() + cx_turn()
+                   + cx_tc(10, ts="2026-12-10T00:00:10.000Z", rl=rl(90, 1797000000))
+                   + cx_tc(20, ts="2026-12-10T00:00:20.000Z", rl=rl(5, 1999999999))
+                   + cx_tc(30, ts="2026-12-10T00:00:30.000Z", rl=rl(8, 1999999999)))
+        conn = self.collect()
+        snap = watchdog.snapshot(conn, {}, now=1797000100)
+        w = [a for a in snap["agents"] if a["agent"] == "cx"][0]["windows"][0]
+        self.assertEqual([h[1] for h in w["history"]], [5, 8])
+        self.assertTrue(all(isinstance(h[0], int) for h in w["history"]))
+        self.assertTrue(snap["generated_at_display"].endswith("+08:00"))
+        self.assertEqual(snap["agents"][0]["display"]["name"], "[Codex] OpenAI")
+
+    def fixture(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "menubar", "fixture-snapshot.json")) as f:
+            return json.load(f)
+
+    def test_AGENTS_377_S19_top_once_layout(self):
+        fx = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "menubar", "fixture-snapshot.json")
+        for w, h in ((160, 45), (60, 20)):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                watchdog.main(["--db", self.db, "top", "--once", "--width", str(w),
+                               "--height", str(h), "--snapshot", fx])
+            lines = buf.getvalue().rstrip("\n").split("\n")
+            self.assertLessEqual(len(lines), h)
+            self.assertTrue(all(len(l) <= w for l in lines))
+            self.assertNotIn("\x1b", buf.getvalue())
+            self.assertTrue(lines[0].startswith("● watchdog  2026-12-13 17:54:52 +08:00"))
+            self.assertIn("─ QUOTA ─", buf.getvalue())
+        out = buf.getvalue()
+        self.assertIn("[Claude-Code] Anthropic", out)
+        full = watchdog.frame_text(watchdog.top_frame(self.fixture(), "7d", 160, 45))
+        lines = full.split("\n")
+        self.assertTrue(lines[0].endswith("[q] Quit  [r] Refresh  [t] Today/7d"))
+        q = [l for l in lines if "[Claude-Code] Anthropic" in l][0]
+        self.assertIn("[Codex] OpenAI", q)  # side by side at 160
+        self.assertIn("resets in 3h 45m", full)
+        self.assertIn("resets in 150h 05m", full)
+        top7 = [l for l in lines if "LAST 7 DAYS BY AGENT/MODEL" in l][0]
+        self.assertTrue(top7.rstrip("─╮ ").endswith("total $199.16"))
+        tk = [l for l in lines if "─ TICKETS " in l][0]
+        self.assertIn("5 tickets", tk)
+        hdr = [l for l in lines if "TICKET " in l and "EFFORT" in l][0].split()
+        self.assertEqual(hdr[1:], ["TICKET", "AGENT", "PROVIDER", "MODEL", "EFFORT", "WEEK", "%",
+                                   "TOKENS", "COST", "│"])
+        qwen = [l for l in lines if "[Codex] OpenAI" in l and "qwen4" in l][0]
+        self.assertIn("[░░░░", qwen)
+        self.assertIn("unknown", qwen)
+        opus = [l for l in lines if "claude-opus-5-5" in l and "[Claude-Code] Anthropic" in l][0]
+        self.assertIn("[" + "█" * 30 + "]", opus)
+
+    def test_AGENTS_377_S20_effort_colours(self):
+        self.assertEqual([watchdog.effort_style(e) for e in
+                          ("low", "MEDIUM", "high", "unknown", None)],
+                         ["green", "yellow", "red", "grey", "grey"])
+        f = watchdog.top_frame(self.fixture(), "7d", 160, 45)
+        segs = [(t.strip(), s) for l in f for t, s in l if t.strip() in
+                ("LOW", "MEDIUM", "HIGH", "UNKNOWN")]
+        self.assertIn(("MEDIUM", "yellow"), segs)
+        self.assertIn(("HIGH", "red"), segs)
+        self.assertIn(("UNKNOWN", "grey"), segs)
+        self.assertEqual([watchdog.bar_style("cc", p) for p in (50, 51, 81)],
+                         ["cc", "yellow", "red"])
+
+    def test_AGENTS_377_S21_menu_bar_title_rule(self):
+        w = lambda m, p: {"window_minutes": m, "used_percent": p}
+        snap = {"agents": [{"agent": "cc", "windows": [w(300, 21.4), w(10080, 4)]},
+                           {"agent": "cx", "windows": [w(300, 1), w(10080, 10)]}]}
+        self.assertEqual(watchdog.title_rule(snap),
+                         {"dot": "green", "parts": [("cc", "21%"), ("cx", "1%")]})
+        snap["agents"][1]["windows"] = [w(10080, 64.6)]
+        self.assertEqual(watchdog.title_rule(snap)["parts"][1], ("cx", "65%w"))
+        for p, dot in ((50, "green"), (50.5, "yellow"), (80, "yellow"), (80.2, "red")):
+            snap["agents"][0]["windows"][0]["used_percent"] = p
+            self.assertEqual(watchdog.title_rule(snap)["dot"], dot)
+
+    def week_db(self, rls):
+        """cx with week snapshots rls=[(ts, used, resets)] and one ticket; returns conn."""
+        with open(self.pricing, "w") as f:
+            json.dump({"gpt-test": {"input": 5, "cache_read": 0, "output": 0}}, f)
+        rl = lambda p, r: {"secondary": {"used_percent": p, "window_minutes": 10080,
+                                         "resets_at": r}, "plan_type": "x"}
+        text = cx_meta() + cx_turn()
+        tot = 0
+        for ts, used, res, toks in rls:
+            tot += toks
+            text += cx_tc(tot, ts=ts, rl=rl(used, res))
+        self.write(os.path.join(self.cx, "r.jsonl"), text)
+        conn = self.collect()
+        watchdog.main(["--db", self.db, "record-dispatch", "--ticket", "T-1", "--agent", "cx",
+                       "--model", "m", "--label", "l", "--cwd", "/w",
+                       "--started-at", "2026-12-01T00:00:00Z"])
+        return watchdog.connect(self.db)
+
+    def test_AGENTS_377_S22_week_pct_inverse(self):
+        # instance: 10% -> 20% for 5 USD => est 50; ticket used 5 USD => 10 %
+        conn = self.week_db([("2026-12-10T00:00:10.000Z", 10, 1999999999, 0),
+                             ("2026-12-10T00:01:00.000Z", 20, 1999999999, 10**6)])
+        snap = watchdog.snapshot(conn, watchdog.load_pricing(self.pricing))
+        self.assertAlmostEqual(snap["tickets"][0]["week_pct"], 10.0)
+        self.assertAlmostEqual(snap["ticket_totals"][0]["week_pct"], 10.0)
+        self.assertIn("10.0%", self.report())
+
+    def test_AGENTS_377_S23_week_pct_fallback_newest(self):
+        # event in an instance with d% < 1 -> newest instance est (50) is used
+        conn = self.week_db([("2026-12-01T00:00:10.000Z", 5, 1765000000 + 900000, 0),
+                             ("2026-12-01T00:01:00.000Z", 5, 1765000000 + 900000, 10**5),
+                             ("2026-12-10T00:00:10.000Z", 10, 1999999999, 0),
+                             ("2026-12-10T00:01:00.000Z", 20, 1999999999, 10**6)])
+        snap = watchdog.snapshot(conn, watchdog.load_pricing(self.pricing))
+        self.assertAlmostEqual(snap["tickets"][0]["week_pct"], 11.0)
+        self.assertEqual(watchdog.week_est_at([(0, 10, None), (20, 30, 50.0)], 5), 50.0)
+
+    def test_AGENTS_377_S24_week_pct_unknown(self):
+        conn = self.week_db([("2026-12-10T00:00:10.000Z", 10, 1999999999, 0),
+                             ("2026-12-10T00:01:00.000Z", 20, 1999999999, 10**6)])
+        with open(self.pricing, "w") as f:
+            json.dump({}, f)
+        snap = watchdog.snapshot(conn, {})
+        self.assertIsNone(snap["tickets"][0]["week_pct"])
+        self.assertEqual(watchdog.pct_text(None), "—")
+        conn2 = watchdog.connect(os.path.join(self.d, "empty.db"))
+        self.assertIsNone(watchdog.week_est_at(watchdog.week_estimates(conn2, {}, "cx"), 1))
+
+    def test_AGENTS_377_S25_week_pct_format(self):
+        self.assertEqual([watchdog.pct_text(p) for p in (3.0, 0.66, 0.05, 0)],
+                         ["3.0%", "0.7%", "<0.1%", "0.0%"])
+        lines = watchdog.frame_text(watchdog.top_frame(self.fixture(), "7d", 160, 45)).split("\n")
+        hdr = [l for l in lines if "TICKET " in l and "EFFORT" in l][0]
+        self.assertLess(hdr.index("WEEK %"), hdr.index("TOKENS"))
+        qwen = [l for l in lines if "qwen4" in l and "AGENTS-379" in l][0]
+        self.assertIn("—", qwen)
+        self.assertIn("4.4%", "".join(lines))
+
+    def test_AGENTS_377_S26_strata_purple(self):
+        f = watchdog.top_frame(self.fixture(), "7d", 160, 45)
+        tag = [l for l in f if any("qwen4" in t for t, _ in l)]
+        self.assertTrue(tag)
+        for l in tag:
+            styles = {s for t, s in l if "[Codex]" in t or "█" in t or "░" in t or t.strip() == "strata"}
+            self.assertEqual(styles, {"strata"}, l)
+
+    # ------------------------------------------------------------ gm (AGENTS-383)
+    def gm_db(self, cid="c1", gens=(), steps=(), ws="/w"):
+        root = os.path.join(self.d, "gemini", "conversations")
+        os.makedirs(root, exist_ok=True)
+        path = os.path.join(root, cid + ".db")
+        c = sqlite3.connect(path)
+        c.execute("CREATE TABLE IF NOT EXISTS steps(idx INTEGER PRIMARY KEY, metadata BLOB)")
+        c.execute("CREATE TABLE IF NOT EXISTS gen_metadata(idx INTEGER PRIMARY KEY, data BLOB,"
+                  " size INTEGER NOT NULL DEFAULT 0)")
+        c.executemany("INSERT OR REPLACE INTO steps VALUES(?,?)", list(steps))
+        c.executemany("INSERT OR REPLACE INTO gen_metadata(idx, data) VALUES(?,?)", list(gens))
+        c.commit()
+        c.close()
+        self.write(os.path.join(self.d, "gemini", "history.jsonl"),
+                   json.dumps({"display": "x", "workspace": ws, "conversationId": cid}) + "\n")
+        return path
+
+    def gm_rows(self, conn):
+        return conn.execute("SELECT event_key, agent, provider, model, effort, ts, cwd, input,"
+                            " cache_read, output FROM usage WHERE agent='gm' ORDER BY event_key"
+                            ).fetchall()
+
+    def test_AGENTS_377_S27_gm_parser(self):
+        t1, t2 = gm_tok(100, 0, 10, 5), gm_tok(200, 300, 20, 7)
+        self.gm_db(gens=[(0, gm_gen(t1)), (1, gm_gen(t2))],
+                   steps=[(1, gm_step(1797000001, t1)), (3, gm_step(1797000003, t2))])
+        rows = self.gm_rows(self.collect())
+        self.assertEqual([r[0] for r in rows], ["gm|c1|0", "gm|c1|1"])
+        self.assertEqual(rows[1][1:5], ("gm", "google", "gemini-4-hydrogen", "low"))
+        self.assertEqual(rows[1][6:], ("/w", 200, 300, 27))  # output = output + thinking
+        self.assertEqual(watchdog.pb_fields(pb(3, 300) + pb(2, "ab")), [(3, 300), (2, b"ab")])
+
+    def test_AGENTS_377_S28_gm_incremental(self):
+        t1, t2 = gm_tok(100, 0, 10, 5), gm_tok(200, 0, 20, 5)
+        path = self.gm_db(gens=[(0, gm_gen(t1))], steps=[(1, gm_step(1797000001, t1))])
+        conn = self.collect()
+        self.assertEqual(watchdog.collect_gm(conn, os.path.join(self.d, "gemini")), 0)
+        self.gm_db(gens=[(1, gm_gen(t2))], steps=[(2, gm_step(1797000002, t2))])
+        self.assertEqual(watchdog.collect_gm(conn, os.path.join(self.d, "gemini")), 1)
+        self.assertEqual(len(self.gm_rows(conn)), 2)
+        self.assertEqual(conn.execute("SELECT max_idx FROM gm_state WHERE path=?",
+                                      (path,)).fetchone()[0], 1)
+
+    def test_AGENTS_377_S29_gm_effort(self):
+        self.assertEqual([watchdog.gm_effort(n) for n in
+                          ("Gemini 4 Hydrogen (Low)", "Gemini 4 Neon (MEDIUM)", "Gemini 4", "", None)],
+                         ["low", "medium", "unknown", "unknown", "unknown"])
+        t = gm_tok(1, 0, 1, 0)
+        self.gm_db(gens=[(0, gm_gen(t, name=None))], steps=[(0, gm_step(1797000000, t))])
+        self.assertEqual(self.gm_rows(self.collect())[0][4], "unknown")
+
+    def test_AGENTS_377_S30_gm_timestamp_match(self):
+        t1, t2, t3 = gm_tok(1, 0, 1, 0), gm_tok(2, 0, 1, 0), gm_tok(3, 0, 1, 0)
+        self.gm_db(gens=[(0, gm_gen(t1)), (1, gm_gen(t2)), (2, gm_gen(t3))],
+                   steps=[(0, gm_step(1797000000)), (2, gm_step(1797000010, t1)),
+                          (5, gm_step(1797000050)), (7, gm_step(1797000070, t3))])
+        ts = [r[5] for r in self.gm_rows(self.collect())]
+        self.assertEqual(ts, [1797000010.5, 1797000010.5, 1797000070.5])  # t2 unmatched
+
+    def test_AGENTS_377_S31_gm_display_without_quota(self):
+        snap = self.fixture()
+        gm = [a for a in snap["agents"] if a["agent"] == "gm"][0]
+        gm["windows"] = []  # gm before the agy statusline-tap logged any bucket
+        self.assertEqual(watchdog.display("gm"), {"name": "[Antigravity] Google",
+                                                  "short": "Antigravity", "tag": "[Antigravity] Google"})
+        self.assertEqual([p[0] for p in watchdog.title_rule(snap)["parts"]], ["cc", "cx"])
+        f = watchdog.top_frame(snap, "7d", 160, 45)
+        txt = watchdog.frame_text(f)
+        q = txt.split("─ QUOTA ─")[1].split("LAST 7 DAYS")[0]
+        self.assertNotIn("Antigravity", q)
+        self.assertNotIn("no quota data", q)
+        row = [l for l in f if any("[Antigravity] Google" in t for t, _ in l)][0]
+        self.assertEqual({s for t, s in row if "[Antigravity]" in t or "░" in t}, {"gm"})
+        tk = [l for l in txt.split("\n") if "AGENTS-383" in l][0]
+        self.assertIn("google", tk)
+        self.assertIn("—", tk)
+        self.assertEqual(watchdog.PROVIDER_STYLE["google"], "gm")
+        conn = watchdog.connect(self.db)
+        watchdog.main(["--db", self.db, "record-dispatch", "--ticket", "T-2", "--agent", "gm",
+                       "--model", "gemini-4-hydrogen", "--label", "l", "--cwd", "/w"])
+        self.assertEqual(conn.execute("SELECT agent FROM dispatch").fetchone()[0], "gm")
+
+    AGY = {"model": {"id": "gemini-4-hydrogen"}, "quota": {  # live agy 1.5.30 shape
+        "3p-5h": {"remaining_fraction": 1},
+        "3p-weekly": {"remaining_fraction": 1},
+        "gemini-5h": {"remaining_fraction": 0.75, "reset_time": "2026-12-13T12:00:00Z",
+                      "reset_in_seconds": 14341},
+        "gemini-weekly": {"remaining_fraction": 0.4, "reset_time": "2026-12-18T01:00:00Z",
+                          "reset_in_seconds": 550808},
+        "gemini-flash": {"remaining_fraction": 1, "reset_time": 1797206400000},
+        "no-info": {"reset_time": "2026-12-14T00:00:00Z"}}}
+
+    def gm_tap(self, payload=None):
+        log = os.path.join(self.d, "tap.log")
+        out = watchdog.tap(json.dumps(payload or self.AGY).encode(), [], log, "gm")
+        return out, log
+
+    def test_AGENTS_377_S32_gm_tap_parses_payload(self):
+        out, log = self.gm_tap()
+        rec = json.loads(open(log).read().splitlines()[0])
+        self.assertEqual(rec["agent"], "gm")
+        conn = watchdog.connect(self.db)
+        self.assertEqual(watchdog.ingest_tap_log(conn, log), 5)
+        rows = conn.execute("SELECT bucket, window_minutes, resets_at, used_percent FROM quota "
+                            "WHERE agent='gm' ORDER BY bucket").fetchall()
+        self.assertEqual(rows, [("3p-5h", 300, None, 0.0), ("3p-weekly", 10080, None, 0.0),
+                                ("gemini-5h", 300, 1797163200, 25.0),
+                                ("gemini-flash", None, 1797206400, 0.0),
+                                ("gemini-weekly", 10080, 1797555600, 60.0)])
+
+    def test_AGENTS_377_S33_gm_tap_passthrough_no_crash(self):
+        out, log = self.gm_tap()
+        self.assertEqual(out, b"")  # stack_with_default draws agy's own line
+        for bad in (b"", b"not json", b"[1,2]", json.dumps({"quota_buckets": 5}).encode(),
+                    json.dumps({"quota_buckets": {"x": {"remaining_fraction": "?"}}}).encode()):
+            self.assertEqual(watchdog.tap(bad, [], log, "gm"), b"")
+        self.assertEqual(len(open(log).read().splitlines()), 1)
+        for inp in (b"garbage", json.dumps(self.AGY).encode()):  # log under a file: unwritable
+            r = subprocess.run([sys.executable, watchdog.__file__, "statusline-tap", "--agent",
+                                "gm", "--log", os.path.join(log, "x", "tap.log")],
+                               input=inp, capture_output=True)
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"", b""))
+        fake = os.path.join(self.d, "fake.sh")
+        self.write(fake, "#!/bin/sh\ncat\n")
+        os.chmod(fake, 0o755)
+        data = json.dumps(self.AGY).encode()
+        self.assertEqual(watchdog.tap(data, [fake], log, "gm"), data)
+
+    def test_AGENTS_377_S34_gm_remaining_fraction_to_used(self):
+        rows = watchdog.gm_quota_rows({"week": {"remaining_fraction": 0.123},
+                                       "5h": {"remaining_fraction": 0},
+                                       "gone": {"remaining_amount": 3}})
+        self.assertEqual([(r[1], r[3]) for r in rows], [("5h", 100.0), ("week", 87.7)])
+        self.assertEqual(watchdog.gm_window("gemini-5h"), 300)
+        self.assertEqual(watchdog.gm_window("3p-weekly"), 10080)
+        self.assertIsNone(watchdog.gm_window("gemini-4-pro"))
+        self.assertIsNone(watchdog.gm_window("15h"))
+
+    def test_AGENTS_377_S35_gm_quota_card(self):
+        out, log = self.gm_tap()
+        conn = watchdog.connect(self.db)
+        watchdog.ingest_tap_log(conn, log)
+        snap = watchdog.snapshot(conn, {}, now=1797150000, show_3p=True)
+        gm = [a for a in snap["agents"] if a["agent"] == "gm"][0]
+        self.assertEqual([w["label"] for w in gm["windows"]],
+                         ["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly", "gemini-flash"])
+        self.assertEqual(watchdog.title_rule(snap)["parts"], [("gm", "25%")])  # gemini, not 3p
+        self.assertEqual([w["resets_at_epoch"] for w in gm["windows"]][2:4], [None, None])
+        txt = watchdog.frame_text(watchdog.top_frame(snap, "7d", 160, 45))
+        q = txt.split("─ QUOTA ─")[1].split("LAST 7 DAYS")[0]
+        self.assertIn("[Antigravity] Google", q)
+        self.assertIn("3p-weekly", q)
+        self.assertIn("60.0%", q)
+        fx = [a for a in self.fixture()["agents"] if a["agent"] == "gm"][0]
+        self.assertEqual([w["label"] for w in fx["windows"]],
+                         ["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"])
+
+    # ------------------------------------------------------------ labels + 3p (AGENTS-377 S36-S38)
+    def top_once(self, *extra):
+        fx = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "menubar", "fixture-snapshot.json")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            watchdog.main(["--db", self.db, "top", "--once", "--width", "120",
+                           "--height", "60", "--snapshot", fx] + list(extra))
+        return buf.getvalue()
+
+    def test_AGENTS_377_S36_3p_hidden_by_default(self):
+        out = self.top_once()
+        q = out.split("─ QUOTA ─")[1].split("LAST 7 DAYS")[0]
+        self.assertIn("gemini-5h", q)
+        self.assertNotIn("3p-", q)
+        snap = watchdog.hide_3p(self.fixture())
+        gm = [a for a in snap["agents"] if a["agent"] == "gm"][0]
+        self.assertEqual([w["label"] for w in gm["windows"]], ["gemini-5h", "gemini-weekly"])
+        out, log = self.gm_tap()
+        conn = watchdog.connect(self.db)
+        watchdog.ingest_tap_log(conn, log)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM quota WHERE bucket LIKE '3p-%'")
+                         .fetchone()[0] > 0, True)  # still logged
+        gm = [a for a in watchdog.snapshot(conn, {}, now=1797150000)["agents"]
+              if a["agent"] == "gm"][0]
+        self.assertFalse(any(w["label"].startswith("3p-") for w in gm["windows"]))
+
+    def test_AGENTS_377_S37_show_3p_opt_in(self):
+        q = self.top_once("--show-3p").split("─ QUOTA ─")[1].split("LAST 7 DAYS")[0]
+        self.assertIn("gemini-5h", q)
+        self.assertIn("3p-5h", q)
+        self.assertIn("3p-weekly", q)
+
+    def test_AGENTS_377_S38_tool_tags(self):
+        want = {"cc": "[Claude-Code] Anthropic", "gm": "[Antigravity] Google",
+                "cx": "[Codex] OpenAI"}
+        for a, tag in want.items():
+            self.assertEqual(watchdog.display(a)["tag"], tag)
+            self.assertEqual(watchdog.display(a)["name"], tag)
+        out = self.top_once()
+        for tag in want.values():
+            self.assertIn(tag, out)
+        for code in ("[cc]", "[gm]", "[cx]"):
+            self.assertNotIn(code, out)
+        tk = [l for l in out.split("\n") if "AGENTS-383" in l][0]
+        self.assertIn("[Antigravity]", tk)
+        for l in out.split("\n"):
+            self.assertLessEqual(len(l), 120)
+
+    def win7_snap(self):
+        """T-OLD (8 d ago, 1M tok = 5 USD), T-NEW (1 d ago, 2M = 10 USD), no ticket (usd_c M)."""
+        with open(self.pricing, "w") as f:
+            json.dump({"gpt-test": {"input": 5, "cache_read": 0, "output": 0}}, f)
+        now = datetime(2026, 12, 10, 12, tzinfo=timezone.utc).timestamp()
+        for sid, cwd, day, m in (("o", "/old", "02", 1), ("n", "/new", "09", 2),
+                                 ("c", "/none", "09", 1)):
+            ts = "2026-12-%sT01:00:00.000Z" % day
+            self.write(os.path.join(self.cx, sid + ".jsonl"),
+                       cx_meta(sid, cwd, ts, provider="openai") + cx_turn(ts=ts)
+                       + cx_tc(m * 10**6, ts=ts))
+        self.collect()
+        for tk, cwd in (("T-OLD", "/old"), ("T-NEW", "/new")):
+            watchdog.main(["--db", self.db, "record-dispatch", "--ticket", tk, "--agent", "cx",
+                           "--model", "m", "--label", "l", "--cwd", cwd,
+                           "--started-at", "2026-12-01T00:00:00Z"])
+        return watchdog.snapshot(watchdog.connect(self.db), watchdog.load_pricing(self.pricing), now)
+
+    def test_AGENTS_377_S39_ticket_totals_7d_window(self):
+        snap = self.win7_snap()
+        self.assertEqual([t["ticket"] for t in snap["ticket_totals_7d"]], ["T-NEW"])
+        self.assertEqual(snap["ticket_totals_7d"][0]["usd"], 10.0)
+        self.assertEqual({t["ticket"] for t in snap["ticket_totals"]}, {"T-OLD", "T-NEW"})
+
+    def test_AGENTS_377_S40_unassigned_plus_tickets(self):
+        snap = self.win7_snap()
+        self.assertEqual(snap["usd_7d"], 15.0)
+        self.assertEqual(snap["unassigned_usd_7d"], 5.0)
+        self.assertAlmostEqual(snap["unassigned_usd_7d"]
+                               + sum(t["usd"] for t in snap["ticket_totals_7d"]), snap["usd_7d"])
+        self.assertEqual(snap["unassigned_usd_7d"],
+                         round(sum(x["usd"] for x in snap["sessions_7d_unassigned"]), 4))
+
+    def test_AGENTS_377_S41_dropdown_scroll(self):
+        fx = os.path.join(os.path.dirname(os.path.abspath(__file__)), "menubar",
+                          "fixture-snapshot.json")
+        d = json.load(open(fx))
+        tt = d["ticket_totals_7d"]
+        self.assertGreaterEqual(len(tt), 8)
+        self.assertEqual([t["usd"] for t in tt], sorted((t["usd"] for t in tt), reverse=True))
+        self.assertAlmostEqual(d["unassigned_usd_7d"] + sum(t["usd"] for t in tt), d["usd_7d"], 3)
+        sw = open(os.path.join(os.path.dirname(fx), "WatchdogBar.swift")).read()
+        for needle in ("Tickets (7d)", "ScrollView(.vertical", "ScrollView(.vertical, showsIndicators: true) { rowsView }.frame(height: listH)"):
+            self.assertIn(needle, sw)
+
+    # ------------------------------------------------------------ redesign (S42-S46)
+    NOW = datetime(2026, 12, 10, 12, tzinfo=timezone.utc).timestamp()
+
+    def snap_at(self):
+        return watchdog.snapshot(watchdog.connect(self.db), watchdog.load_pricing(self.pricing),
+                                 self.NOW)
+
+    def mixed_sessions(self):
+        with open(self.pricing, "w") as f:
+            json.dump({"claude-x": {"output": 10}, "gpt-test": {"input": 5, "cache_read": 0,
+                                                                  "output": 0}}, f)
+        ts = "2026-12-10T01:00:00.000Z"
+        self.write(os.path.join(self.cc, "a.jsonl"),
+                   json.dumps({"type": "ai-title", "aiTitle": "generated", "sessionId": "ccAAAAAAAA"}) + "\n"
+                   + json.dumps({"type": "agent-name", "agentName": "user named", "sessionId": "ccAAAAAAAA"}) + "\n"
+                   + json.dumps({"type": "ai-title", "aiTitle": "later gen", "sessionId": "ccAAAAAAAA"}) + "\n"
+                   + cc_line("m1", "r1", 10**6, sid="ccAAAAAAAA", cwd="/u1", ts=ts)
+                   + cc_line("m2", "r2", 10**5, sid="ccBBBBBBBB", cwd="/u2", ts=ts))
+        self.write(os.path.join(self.cx, "x.jsonl"),
+                   cx_meta("cxCCCCCCCC", "/u3", ts, provider="openai") + cx_turn(ts=ts)
+                   + cx_tc(10**6, ts=ts))
+        self.write(os.path.join(self.d, "codex", "session_index.jsonl"),
+                   json.dumps({"id": "cxCCCCCCCC", "thread_name": "old", "updated_at": "2026-12-01T00:00:00Z"}) + "\n"
+                   + json.dumps({"id": "cxCCCCCCCC", "thread_name": "codex thread", "updated_at": "2026-12-09T00:00:00Z"}) + "\n")
+        t1 = gm_tok(100, 0, 10, 5)
+        self.gm_db(cid="gmDDDDDDDD", gens=[(0, gm_gen(t1))], steps=[(1, gm_step(1796875200, t1))])
+        c = sqlite3.connect(os.path.join(self.d, "gemini", "conversation_summaries.db"))
+        c.execute("CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT)")
+        c.execute("INSERT INTO conversation_summaries VALUES('gmDDDDDDDD', 'agy title')")
+        c.commit()
+        c.close()
+        self.collect()
+        return self.snap_at()
+
+    def test_AGENTS_377_S42_session_titles(self):
+        snap = self.mixed_sessions()
+        t = {(x["agent"], x["session_id"]): x["title"] for x in snap["sessions_7d_unassigned"]}
+        self.assertEqual(t[("cc", "ccAAAAAAAA")], "user named")  # user-set beats ai-title
+        self.assertEqual(t[("cx", "cxCCCCCCCC")], "codex thread")
+        self.assertEqual(t[("gm", "gmDDDDDDDD")], "agy title")
+        self.assertEqual(t[("cc", "ccBBBBBBBB")], "cc ccBBBBBB")  # fallback `<tool> <id8>`
+        self.assertEqual(snap["sessions_7d_unassigned"][0]["title"], "user named")  # usd desc
+
+    def test_AGENTS_377_S43_sessions_sum_unassigned(self):
+        snap = self.mixed_sessions()
+        s = snap["sessions_7d_unassigned"]
+        self.assertEqual([x["usd"] for x in s], sorted((x["usd"] for x in s), reverse=True))
+        self.assertEqual(snap["unassigned_usd_7d"], round(sum(x["usd"] for x in s), 4))
+        self.assertEqual(set(s[0]), {"agent", "session_id", "title", "usd", "tokens"})
+        self.assertEqual(snap["unassigned_usd_7d"], snap["usd_7d"])  # no tickets here
+
+    def test_AGENTS_377_S44_usd_by_agent_sums(self):
+        snap = self.mixed_sessions()
+        b = snap["usd_by_agent_7d"]
+        self.assertEqual(set(b), {"cc", "cx", "gm", "other"})
+        self.assertEqual((b["cc"], b["cx"]), (11.0, 5.0))
+        self.assertAlmostEqual(sum(b.values()), snap["usd_7d"], 3)
+
+    def test_AGENTS_377_S45_gm_rolling_segments(self):
+        conn = watchdog.connect(self.db)
+        with open(self.pricing, "w") as f:
+            json.dump({"m": {"input": 10, "cache_read": 0, "output": 0}}, f)
+        res = int(self.NOW) + 86400
+
+        def quota(agent, rows, bucket):
+            for ts, u in rows:
+                conn.execute("INSERT INTO quota VALUES(?,?,?,?,?,?,?)",
+                             (agent, ts, 10080, res, u, None, bucket))
+            conn.execute("INSERT INTO usage(event_key, agent, session_id, model, ts, input, total,"
+                         " provider) VALUES(?,?,?,?,?,?,?,?)",
+                         ("k" + agent, agent, "s", "m", rows[1][0] + 1, 10**6, 10**6, "x"))
+        # used% 5.0 -> 0.3 (reset inside instance) -> 0.6: only the newest segment counts
+        quota("gm", [(1000, 5.0), (2000, 0.3), (3000, 0.6)], "gemini-weekly")
+        quota("cx", [(1000, 5.0), (2000, 0.3), (3000, 0.6)], None)
+        conn.commit()
+        ag = {a["agent"]: a for a in self.snap_at()["agents"]}
+        self.assertEqual(ag["gm"]["windows"][0]["est_full_usd"], round(10 * 100 / 0.3, 2))
+        self.assertIsNone(ag["cx"]["windows"][0]["est_full_usd"])  # Δ 0.3 < 1 for cc/cx
+        conn.execute("UPDATE quota SET used_percent=0.5 WHERE ts=3000 AND agent='gm'")
+        conn.commit()
+        self.assertIsNone({a["agent"]: a for a in self.snap_at()["agents"]}
+                          ["gm"]["windows"][0]["est_full_usd"])  # Δ 0.2 < 0.25
+
+    def test_AGENTS_377_S46_signing(self):
+        here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "menubar")
+        sh = open(os.path.join(here, "build.sh")).read()
+        self.assertIn("Apple Development", sh)
+
+        def build(identities):
+            bin_ = os.path.join(self.d, "bin" + str(len(identities)))
+            os.makedirs(bin_)
+            log = os.path.join(self.d, "codesign.log")
+            for name, body in (
+                    ("security", "printf '%s' '%s'" % ("%s", identities)),
+                    ("swiftc", 'while [ $# -gt 0 ]; do [ "$1" = -o ] && o="$2"; shift; done; echo > "$o"'),
+                    ("codesign", 'echo "$@" >> "%s"' % log)):
+                self.write(os.path.join(bin_, name), "#!/bin/sh\n" + body + "\n")
+                os.chmod(os.path.join(bin_, name), 0o755)
+            work = os.path.join(self.d, "mb" + str(len(identities)))
+            os.makedirs(work)
+            for f in ("build.sh", "WatchdogBar.swift"):
+                self.write(os.path.join(work, f), open(os.path.join(here, f)).read()
+                           if f == "build.sh" else "")
+            env = dict(os.environ, PATH=bin_ + ":" + os.environ["PATH"],
+                       SWIFTC=os.path.join(bin_, "swiftc"))
+            r = subprocess.run(["/bin/sh", os.path.join(work, "build.sh")], env=env,
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = open(log).read() if os.path.exists(log) else ""
+            if os.path.exists(log):
+                os.remove(log)
+            return out, r.stdout + r.stderr
+        h = "A" * 40
+        out, shown = build('  1) %s "Apple Development: Test User (ABCDE12345)"\n     1 valid identities found\n' % h)
+        self.assertIn("--sign " + h, out)
+        self.assertNotIn("Test User", shown)
+        self.assertNotIn("ABCDE12345", shown)
+        out, _ = build("     0 valid identities found\n")
+        self.assertIn("--sign -", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

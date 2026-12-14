@@ -1,0 +1,167 @@
+{
+ "_comment": "USD per 1M tokens, official pages only. Models absent here have no official API price: cost unknown.",
+ "claude-fable-5-2": {
+  "input": 8,
+  "cache_write_5m": 10,
+  "cache_write_1h": 16,
+  "cache_read": 0.2,
+  "output": 40,
+  "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+  "fetched_at": "2026-12-12"
+ },
+ "claude-opus-5-5": {
+  "input": 4,
+  "cache_write_5m": 5,
+  "cache_write_1h": 8,
+  "cache_read": 0.2,
+  "output": 20,
+  "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+  "fetched_at": "2026-12-12"
+ },
+ "claude-sonnet-5-5": {
+  "input": 2,
+  "cache_write_5m": 2.5,
+  "cache_write_1h": 4,
+  "cache_read": 0.1,
+  "output": 10,
+  "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+  "fetched_at": "2026-12-12"
+ },
+ "claude-haiku-5-5": {
+  "input": 0.1,
+  "cache_write_5m": 0.125,
+  "cache_write_1h": 0.2,
+  "cache_read": 0.01,
+  "output": 0.5,
+  "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
+  "fetched_at": "2026-12-12",
+  "long_context": {
+   "threshold": 100000,
+   "input": 0.5,
+   "cache_write_5m": 0.625,
+   "cache_write_1h": 1,
+   "cache_read": 0.05,
+   "output": 2.5
+  }
+ },
+ "gpt-6.3-astra": {
+  "input": 8,
+  "cache_write_5m": null,
+  "cache_write_1h": null,
+  "cache_read": 0.4,
+  "output": 40,
+  "source_url": "https://developers.openai.com/api/docs/pricing",
+  "fetched_at": "2026-12-12",
+  "note": "Standard tier, short context (<=272K)"
+ },
+ "gpt-6-astra": {
+  "input": 10,
+  "cache_write_5m": null,
+  "cache_write_1h": null,
+  "cache_read": 1,
+  "output": 50,
+  "source_url": "https://developers.openai.com/api/docs/pricing",
+  "fetched_at": "2026-12-12",
+  "note": "Standard tier, short context (<=272K)"
+ },
+ "gpt-6.1-sol": {
+  "input": 2,
+  "cache_write_5m": null,
+  "cache_write_1h": null,
+  "cache_read": 0.1,
+  "output": 10,
+  "source_url": "https://developers.openai.com/api/docs/pricing",
+  "fetched_at": "2026-12-12",
+  "note": "Standard tier, short context (<=272K)"
+ },
+ "gpt-6-sol": {
+  "input": 2,
+  "cache_write_5m": null,
+  "cache_write_1h": null,
+  "cache_read": 0.2,
+  "output": 10,
+  "source_url": "https://developers.openai.com/api/docs/pricing",
+  "fetched_at": "2026-12-12",
+  "note": "Standard tier, short context (<=272K)"
+ },
+ "gpt-6-luna": {
+  "input": 0.1,
+  "cache_write_5m": null,
+  "cache_write_1h": null,
+  "cache_read": 0.01,
+  "output": 0.5,
+  "source_url": "https://developers.openai.com/api/docs/pricing",
+  "fetched_at": "2026-12-12",
+  "note": "Standard tier, short context (<=272K)"
+ },
+ "gpt-5.6-sol": {
+  "input": 5,
+  "cache_write_5m": null,
+  "cache_write_1h": null,
+  "cache_read": 0.5,
+  "output": 30,
+  "source_url": "https://developers.openai.com/api/docs/pricing",
+  "fetched_at": "2026-12-12",
+  "note": "Standard tier, short context (<=272K)"
+ },
+ "gpt-5.6-terra": {
+  "input": 2,
+  "cache_write_5m": null,
+  "cache_write_1h": null,
+  "cache_read": 0.2,
+  "output": 12,
+  "source_url": "https://developers.openai.com/api/docs/pricing",
+  "fetched_at": "2026-12-12",
+  "note": "Standard tier, short context (<=272K)"
+ },
+ "gpt-5.6-luna": {
+  "input": 0.2,
+  "cache_write_5m": null,
+  "cache_write_1h": null,
+  "cache_read": 0.02,
+  "output": 1.2,
+  "source_url": "https://developers.openai.com/api/docs/pricing",
+  "fetched_at": "2026-12-12",
+  "note": "Standard tier, short context (<=272K)"
+ },
+ "gemini-4-carbon": {
+  "input": 4,
+  "cache_write_5m": null,
+  "cache_write_1h": null,
+  "cache_read": 0.2,
+  "output": 20,
+  "source_url": "https://ai.google.dev/gemini-api/docs/pricing (301 -> https://aistudio.google.com/docs/pricing)",
+  "fetched_at": "2026-12-13",
+  "note": "Standard paid tier; output includes thinking tokens; cache_read = context caching price."
+ },
+ "gemini-4-neon": {
+  "input": 3,
+  "cache_write_5m": null,
+  "cache_write_1h": null,
+  "cache_read": 0.15,
+  "output": 15,
+  "source_url": "https://ai.google.dev/gemini-api/docs/pricing (301 -> https://aistudio.google.com/docs/pricing)",
+  "fetched_at": "2026-12-13",
+  "note": "Standard paid tier; output includes thinking tokens; cache_read = context caching price."
+ },
+ "gemini-4-hydrogen": {
+  "input": 1.5,
+  "cache_write_5m": null,
+  "cache_write_1h": null,
+  "cache_read": 0.075,
+  "output": 7.5,
+  "source_url": "https://ai.google.dev/gemini-api/docs/pricing (301 -> https://aistudio.google.com/docs/pricing)",
+  "fetched_at": "2026-12-13",
+  "note": "Standard paid tier; output includes thinking tokens; cache_read = context caching price."
+ },
+ "gemini-3.6-flash": {
+  "input": 0.75,
+  "cache_write_5m": null,
+  "cache_write_1h": null,
+  "cache_read": 0.075,
+  "output": 3.75,
+  "source_url": "https://ai.google.dev/gemini-api/docs/pricing (301 -> https://aistudio.google.com/docs/pricing)",
+  "fetched_at": "2026-12-13",
+  "note": "Standard paid tier; output includes thinking tokens; cache_read = context caching price. Price through 2026-12-31; $1.50/$7.50/$0.15 from 2027-01-01."
+ }
+}
