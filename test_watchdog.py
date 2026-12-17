@@ -3,6 +3,7 @@ import io
 import json
 import subprocess
 import os
+import shutil
 import sqlite3
 import stat
 import sys
@@ -897,6 +898,75 @@ class BDD(Base):
         self.assertNotIn("ABCDE12345", shown)
         out, _ = build("     0 valid identities found\n")
         self.assertIn("--sign -", out)
+
+    # ------------------------------------------------ dev.sh (AGENTS-411)
+    def dev_env(self, *, python3=True, running=False, build_rc=0):
+        """Copy dev.sh and a stub menubar/build.sh into a temp repo; stub tools on a temp PATH.
+
+        Every stub appends its call to calls.log. Nothing real is killed or opened.
+        """
+        self.setUpDev()
+        app = os.path.join(self.d, "repo")
+        os.makedirs(os.path.join(app, "menubar"))
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dev.sh")) as f:
+            self.write(os.path.join(app, "dev.sh"), f.read())
+        self.write(os.path.join(app, "menubar", "build.sh"),
+                   'echo "build.sh" >> "%s"\nexit %d\n' % (self.calls, build_rc))
+        bin_ = os.path.join(self.d, "bin")
+        os.makedirs(bin_)
+        stubs = {
+            "pgrep": 'echo "pgrep $*" >> "%s"\n[ -e "%s" ]\n' % (self.calls, self.flag),
+            "pkill": 'echo "pkill $*" >> "%s"\n/bin/rm -f "%s"\n' % (self.calls, self.flag),
+            "open": 'echo "open $*" >> "%s"\n' % self.calls,
+        }
+        if python3:
+            stubs["python3"] = "exit 0\n"
+        for name, body in stubs.items():
+            self.write(os.path.join(bin_, name), "#!/bin/sh\n" + body)
+            os.chmod(os.path.join(bin_, name), 0o755)
+        # Real tools dev.sh needs, but no python3 unless the test asks for one.
+        for tool in ("dirname", "sleep"):
+            os.symlink(shutil.which(tool), os.path.join(bin_, tool))
+        swiftc = os.path.join(bin_, "swiftc")
+        self.write(swiftc, "#!/bin/sh\nexit 0\n")
+        os.chmod(swiftc, 0o755)
+        if running:
+            self.write(self.flag, "")
+        env = dict(os.environ, PATH=bin_, SWIFTC=swiftc)
+        cwd = os.path.join(self.d, "elsewhere")
+        os.makedirs(cwd, exist_ok=True)
+        r = subprocess.run(["/bin/sh", os.path.join(app, "dev.sh")], env=env, cwd=cwd,
+                           capture_output=True, text=True)
+        calls = []
+        if os.path.exists(self.calls):
+            with open(self.calls) as f:
+                calls = f.read().splitlines()
+        return r, calls, os.path.join(app, "menubar", "WatchdogBar.app")
+
+    def setUpDev(self):
+        self.calls = os.path.join(self.d, "calls.log")
+        self.flag = os.path.join(self.d, "running")
+
+    def test_AGENTS_411_S1_missing_python3_no_build(self):
+        r, calls, _ = self.dev_env(python3=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("python3", r.stderr)
+        self.assertNotIn("build.sh", calls)
+
+    def test_AGENTS_411_S2_quit_old_before_build_then_open(self):
+        r, calls, app = self.dev_env(running=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("pkill -x WatchdogBar", calls)
+        # old process quit (and confirmed gone) before build.sh; open is the last call
+        self.assertLess(calls.index("pkill -x WatchdogBar"), calls.index("build.sh"))
+        self.assertLess(calls.index("build.sh"), len(calls) - 1)
+        self.assertEqual(calls[-1], "open " + app)
+
+    def test_AGENTS_411_S3_build_failure_does_not_open(self):
+        r, calls, _ = self.dev_env(build_rc=3)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("build.sh", calls)
+        self.assertFalse(any(c.startswith("open") for c in calls), calls)
 
 
 if __name__ == "__main__":
