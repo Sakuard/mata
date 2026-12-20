@@ -1122,6 +1122,100 @@ class BDD(Base):
             self.assertTrue(d.get(key), f"toolLogo({key!r}) did not load bundled PNG")
         self.assertFalse(d.get("strata"), "strata should fall back without a PNG logo")
 
+    def test_AGENTS_493_S1_outside_bar_100pt_no_expand(self):
+        d = self.bar_self_test("island_hover")
+        self.assertEqual(d["initial_state"], "dormant")
+        self.assertEqual(d["state_outside_below_100"], "dormant")
+        self.assertEqual(d["state_outside_left_100"], "dormant")
+        self.assertAlmostEqual(d["proximity_glow_outside_below_100"], 0.38, places=2)
+
+    def test_AGENTS_493_S2_inside_bar_expands_and_grace_retracts(self):
+        d = self.bar_self_test("island_hover")
+        self.assertEqual(d["state_inside_bar"], "expanded")
+        dorm_rect = d["dormant_hit_rect"]
+        exp_rect = d["expanded_hit_rect"]
+        self.assertGreater(exp_rect[2], dorm_rect[2])
+        self.assertGreater(exp_rect[3], dorm_rect[3])
+        self.assertEqual(d["state_during_grace"], "expanded")
+        self.assertEqual(d["state_after_grace"], "dormant")
+
+    def test_AGENTS_493_S3_transparent_area_hit_test_nil_and_click_through(self):
+        d = self.bar_self_test("island_hover")
+        self.assertTrue(d["hit_outside_dormant_below_nil"])
+        self.assertTrue(d["hit_outside_dormant_left_nil"])
+        self.assertTrue(d["hit_inside_dormant_non_nil"])
+        self.assertTrue(d["hit_outside_expanded_nil"])
+        self.assertTrue(d["hit_inside_expanded_non_nil"])
+
+        sw = self.bar_swift()
+        self.assertNotIn(".inVisibleRect", sw, "NSTrackingArea must not use .inVisibleRect")
+        self.assertIn("override func hitTest(", sw)
+        self.assertIn("ignoresMouseEvents", sw)
+
+    def test_AGENTS_493_S4_dormant_compact_usage_percent(self):
+        d = self.bar_self_test("island_hover")
+        parts = d["dormant_parts"]
+        self.assertEqual(len(parts), 3)
+        self.assertEqual([p["agent"] for p in parts], ["cc", "cx", "gm"])
+        self.assertEqual([p["text"] for p in parts], ["21%", "1%", "5%"])
+        self.assertTrue(all(p["text"].endswith("%") for p in parts))
+
+        # Dormant bar widens to fit 3 providers and stays centered at top of 720x380 panel
+        x, y, w, h = d["dormant_hit_rect"]
+        self.assertGreater(w, 154)
+        self.assertLess(w, 720)
+        self.assertAlmostEqual(x + w / 2.0, 360.0, places=1)
+        self.assertAlmostEqual(y + h, 380.0, places=1)
+
+        sw = self.bar_swift()
+        m_dormant = re.search(r"private var dormantLayer: some View \{.*?private func dormantItemView.*?^\s{4}\}", sw, re.S | re.M)
+        self.assertIsNotNone(m_dormant, "dormantLayer / dormantItemView not found")
+        self.assertIn("TitleRule(model.snap)", m_dormant.group(0))
+        self.assertIn("ToolGlyph(agent:", m_dormant.group(0))
+        self.assertIn("agentColor(", m_dormant.group(0))
+
+    def test_AGENTS_493_S5_notch_split_no_overlap(self):
+        d = self.bar_self_test("notch_dormant")
+        # Notch rect (208 x 37.5) centered at top of 720 x 380 panel
+        nx, ny, nw, nh = d["notch_rect"]
+        bx, by, bw, bh = d["bar_rect"]
+        self.assertAlmostEqual(nw, 208.0, places=1)
+        self.assertAlmostEqual(nh, 37.5, places=1)
+        self.assertAlmostEqual(bh, 37.5, places=1)
+        self.assertGreater(bw, nw)
+        self.assertAlmostEqual(bx + bw / 2.0, 360.0, places=1)
+        self.assertAlmostEqual(by + bh, 380.0, places=1)
+
+        # Left side has cc, right side has cx & gm
+        self.assertEqual([p["agent"] for p in d["left_items"]], ["cc"])
+        self.assertEqual([p["agent"] for p in d["right_items"]], ["cx", "gm"])
+
+        # Every % item frame must be inside bar_rect and NOT intersect notch_rect
+        items = d["item_frames"]
+        self.assertEqual(len(items), 3)
+        for item in items:
+            ix, iy, iw, ih = item["rect"]
+            self.assertGreater(iw, 0)
+            self.assertGreater(ih, 0)
+            self.assertGreaterEqual(ix, bx)
+            self.assertLessEqual(ix + iw, bx + bw)
+            overlaps_x = (ix < nx + nw) and (ix + iw > nx)
+            overlaps_y = (iy < ny + nh) and (iy + ih > ny)
+            self.assertFalse(overlaps_x and overlaps_y,
+                             f"item {item} overlaps notch_rect {d['notch_rect']}")
+
+        # Hit area covers the full bar including the notch segment; transparent outside is nil
+        self.assertTrue(d["hit_notch_center_non_nil"])
+        self.assertTrue(d["hit_left_wing_non_nil"])
+        self.assertTrue(d["hit_right_wing_non_nil"])
+        self.assertTrue(d["hit_outside_below_100_nil"])
+
+        # Dynamic NSScreen reading (not hardcoded)
+        sw = self.bar_swift()
+        self.assertIn("safeAreaInsets.top", sw)
+        self.assertIn("auxiliaryTopLeftArea", sw)
+        self.assertIn("auxiliaryTopRightArea", sw)
+
 
 if __name__ == "__main__":
     unittest.main()

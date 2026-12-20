@@ -7,6 +7,7 @@
 //                                                run headless layout/state-machine checks and print JSON
 import SwiftUI
 import AppKit
+import Combine
 
 // MARK: - Snapshot JSON (additive fields are optional)
 
@@ -264,11 +265,38 @@ enum IslandTab: String {
     case tickets
 }
 
+struct NotchMetrics: Equatable, Sendable {
+    let width: CGFloat
+    let height: CGFloat
+    var hasNotch: Bool { width > 0 && height > 0 }
+    static let none = NotchMetrics(width: 0, height: 0)
+
+    @MainActor
+    static func from(screen: NSScreen?) -> NotchMetrics {
+        guard let s = screen else { return .none }
+        let topInset = s.safeAreaInsets.top
+        guard topInset > 0,
+              let left = s.auxiliaryTopLeftArea,
+              let right = s.auxiliaryTopRightArea else {
+            return .none
+        }
+        let gap = right.minX - left.maxX
+        guard gap > 0 else { return .none }
+        return NotchMetrics(width: gap, height: topInset)
+    }
+}
+
 enum IslandGeometry {
     static let notchSize = CGSize(width: 154, height: 31)
     static let peekSize = CGSize(width: 344, height: 36)
     static let outerFramePadding = EdgeInsets(top: 0, leading: 5, bottom: 5, trailing: 5)
     static let outerBottomRadius: CGFloat = 28
+
+    static let dormantItemSlotWidth: CGFloat = 52
+    static let dormantItemSpacing: CGFloat = 10
+    static let dormantOuterPad: CGFloat = 12
+    static let dormantNotchPad: CGFloat = 10
+    static let dormantDotSlotWidth: CGFloat = 14
 
     static func innerBottomRadius(for state: IslandState) -> CGFloat {
         switch state {
@@ -278,10 +306,53 @@ enum IslandGeometry {
         }
     }
 
-    static func size(state: IslandState, mode: IslandLayoutMode, tab: IslandTab, activeCount: Int) -> CGSize {
+    static func splitDormantParts(_ parts: [(agent: String, text: String)])
+        -> (left: [(agent: String, text: String)], right: [(agent: String, text: String)])
+    {
+        let n = parts.count
+        guard n > 0 else { return ([], []) }
+        let leftCount = n == 1 ? 1 : n / 2
+        return (Array(parts.prefix(leftCount)), Array(parts.dropFirst(leftCount)))
+    }
+
+    static func dormantWingWidth(partCount: Int) -> CGFloat {
+        guard partCount > 0 else { return 0 }
+        let leftCount = partCount == 1 ? 1 : partCount / 2
+        let rightCount = partCount - leftCount
+        let leftW = dormantOuterPad + dormantDotSlotWidth
+            + CGFloat(leftCount) * dormantItemSlotWidth
+            + CGFloat(max(0, leftCount - 1)) * dormantItemSpacing
+            + dormantNotchPad
+        let rightW: CGFloat = rightCount == 0 ? 0 : (
+            dormantNotchPad
+            + CGFloat(rightCount) * dormantItemSlotWidth
+            + CGFloat(max(0, rightCount - 1)) * dormantItemSpacing
+            + dormantOuterPad
+        )
+        return max(leftW, rightW)
+    }
+
+    static func dormantSize(partCount: Int, notch: NotchMetrics = .none) -> CGSize {
+        if notch.hasNotch {
+            let wing = dormantWingWidth(partCount: partCount)
+            return CGSize(width: notch.width + wing * 2, height: notch.height)
+        }
+        guard partCount > 0 else { return notchSize }
+        let w = max(notchSize.width, CGFloat(52 + partCount * 54 + max(0, partCount - 1) * 10))
+        return CGSize(width: w, height: notchSize.height)
+    }
+
+    static func size(
+        state: IslandState,
+        mode: IslandLayoutMode,
+        tab: IslandTab,
+        activeCount: Int,
+        dormantPartCount: Int = 0,
+        notch: NotchMetrics = .none
+    ) -> CGSize {
         switch state {
         case .dormant:
-            return notchSize
+            return dormantSize(partCount: dormantPartCount, notch: notch)
         case .peek:
             return peekSize
         case .expanded:
@@ -302,6 +373,103 @@ enum IslandGeometry {
                 }
             }
         }
+    }
+
+    static func hitSize(
+        state: IslandState,
+        mode: IslandLayoutMode,
+        tab: IslandTab,
+        activeCount: Int,
+        dormantPartCount: Int = 0,
+        notch: NotchMetrics = .none
+    ) -> CGSize {
+        let base = size(
+            state: state,
+            mode: mode,
+            tab: tab,
+            activeCount: activeCount,
+            dormantPartCount: dormantPartCount,
+            notch: notch
+        )
+        if state == .expanded {
+            return CGSize(
+                width: base.width + outerFramePadding.leading + outerFramePadding.trailing,
+                height: base.height + outerFramePadding.top + outerFramePadding.bottom
+            )
+        }
+        return base
+    }
+
+    static func hitRect(
+        in bounds: NSRect,
+        state: IslandState,
+        mode: IslandLayoutMode,
+        tab: IslandTab,
+        activeCount: Int,
+        dormantPartCount: Int = 0,
+        notch: NotchMetrics = .none
+    ) -> NSRect {
+        let sz = hitSize(
+            state: state,
+            mode: mode,
+            tab: tab,
+            activeCount: activeCount,
+            dormantPartCount: dormantPartCount,
+            notch: notch
+        )
+        let x = (bounds.width - sz.width) / 2
+        let y = bounds.height - sz.height
+        return NSRect(x: x, y: y, width: sz.width, height: sz.height)
+    }
+
+    static func dormantItemFrames(
+        in bounds: NSRect,
+        parts: [(agent: String, text: String)],
+        notch: NotchMetrics
+    ) -> (barRect: NSRect, notchRect: NSRect, items: [(agent: String, text: String, rect: NSRect)]) {
+        let barRect = hitRect(
+            in: bounds,
+            state: .dormant,
+            mode: .radial,
+            tab: .quotas,
+            activeCount: parts.count,
+            dormantPartCount: parts.count,
+            notch: notch
+        )
+        let notchRect = notch.hasNotch
+            ? NSRect(x: barRect.midX - notch.width / 2, y: barRect.minY, width: notch.width, height: notch.height)
+            : .zero
+        let itemH: CGFloat = 18
+        let itemY = barRect.midY - itemH / 2
+        var frames: [(agent: String, text: String, rect: NSRect)] = []
+
+        if notch.hasNotch {
+            let split = splitDormantParts(parts)
+            // Left wing: right-aligned against notchRect.minX - dormantNotchPad
+            let leftItemsTotalW = CGFloat(split.left.count) * dormantItemSlotWidth
+                + CGFloat(max(0, split.left.count - 1)) * dormantItemSpacing
+            var lx = notchRect.minX - dormantNotchPad - leftItemsTotalW
+            for p in split.left {
+                frames.append((p.agent, p.text, NSRect(x: lx, y: itemY, width: dormantItemSlotWidth, height: itemH)))
+                lx += dormantItemSlotWidth + dormantItemSpacing
+            }
+            // Right wing: left-aligned against notchRect.maxX + dormantNotchPad
+            var rx = notchRect.maxX + dormantNotchPad
+            for p in split.right {
+                frames.append((p.agent, p.text, NSRect(x: rx, y: itemY, width: dormantItemSlotWidth, height: itemH)))
+                rx += dormantItemSlotWidth + dormantItemSpacing
+            }
+        } else {
+            let totalW = dormantDotSlotWidth
+                + CGFloat(parts.count) * dormantItemSlotWidth
+                + CGFloat(max(0, parts.count - 1)) * dormantItemSpacing
+            var x = barRect.midX - totalW / 2 + dormantDotSlotWidth
+            for p in parts {
+                frames.append((p.agent, p.text, NSRect(x: x, y: itemY, width: dormantItemSlotWidth, height: itemH)))
+                x += dormantItemSlotWidth + dormantItemSpacing
+            }
+        }
+        return (barRect, notchRect, frames)
     }
 }
 
@@ -446,6 +614,7 @@ final class IslandStateMachine: ObservableObject {
     @Published var contentRevealed: Bool = false
     @Published var arcFillProgress: CGFloat = 0
     @Published var activeAgents: Set<String> = ["cc", "cx", "gm"]
+    @Published var notch: NotchMetrics = .none
 
     private var retractWork: DispatchWorkItem?
     private var sweepWork: DispatchWorkItem?
@@ -454,8 +623,9 @@ final class IslandStateMachine: ObservableObject {
     static let retractSpring = Animation.spring(response: 0.38, dampingFraction: 0.94)
     static let contentEase = Animation.easeOut(duration: 0.34)
 
-    init(initialState: IslandState = .dormant) {
+    init(initialState: IslandState = .dormant, notch: NotchMetrics = .none) {
         self.state = initialState
+        self.notch = notch
         if initialState == .expanded {
             self.contentRevealed = true
             self.arcFillProgress = 1
@@ -1061,12 +1231,18 @@ struct DynamicIslandView: View {
         (model.snap?.agents ?? []).filter { hasQuota($0) && machine.activeAgents.contains($0.agent) }
     }
 
+    private var dormantRule: TitleRule {
+        TitleRule(model.snap)
+    }
+
     private var targetSize: CGSize {
         IslandGeometry.size(
             state: machine.state,
             mode: machine.layoutMode,
             tab: machine.tab,
-            activeCount: activeQuotaAgents.count
+            activeCount: activeQuotaAgents.count,
+            dormantPartCount: dormantRule.parts.count,
+            notch: machine.notch
         )
     }
 
@@ -1184,23 +1360,90 @@ struct DynamicIslandView: View {
         }
     }
 
-    // MARK: Dormant Layer (154 × 31 pt)
+    // MARK: Dormant Layer (compact provider logos + 5h usage %; splits around physical notch when present)
     private var dormantLayer: some View {
-        VStack(spacing: 0) {
-            Spacer()
-            Capsule()
-                .fill(LinearGradient(
-                    colors: [Palette.blue.opacity(0.6), Palette.violet.opacity(0.9), Palette.peach.opacity(0.85)],
-                    startPoint: .leading, endPoint: .trailing
-                ))
-                .frame(width: 28, height: 2)
-                .opacity(breathe ? 0.92 : 0.35)
-                .shadow(color: Palette.violet.opacity(0.75), radius: 4, y: 0)
-                .padding(.bottom, 4)
+        let rule = TitleRule(model.snap)
+        let notch = machine.notch
+        let size = IslandGeometry.dormantSize(partCount: rule.parts.count, notch: notch)
+        let dotColor = model.error == nil ? rule.dot : Palette.red
+
+        return ZStack(alignment: .bottom) {
+            if !rule.parts.isEmpty {
+                if notch.hasNotch {
+                    let split = IslandGeometry.splitDormantParts(rule.parts)
+                    let wingW = IslandGeometry.dormantWingWidth(partCount: rule.parts.count)
+                    HStack(spacing: 0) {
+                        // Left wing: status dot + left providers, right-aligned beside notch
+                        HStack(spacing: IslandGeometry.dormantItemSpacing) {
+                            Circle()
+                                .fill(dotColor)
+                                .frame(width: 5.5, height: 5.5)
+                                .shadow(color: dotColor.opacity(0.8), radius: 3)
+                            ForEach(Array(split.left.enumerated()), id: \.offset) { _, p in
+                                dormantItemView(agent: p.agent, text: p.text)
+                            }
+                        }
+                        .padding(.leading, IslandGeometry.dormantOuterPad)
+                        .padding(.trailing, IslandGeometry.dormantNotchPad)
+                        .frame(width: wingW, height: size.height, alignment: .trailing)
+
+                        // Middle: empty space matching physical notch width
+                        Color.clear
+                            .frame(width: notch.width, height: size.height)
+
+                        // Right wing: right providers, left-aligned beside notch
+                        HStack(spacing: IslandGeometry.dormantItemSpacing) {
+                            ForEach(Array(split.right.enumerated()), id: \.offset) { _, p in
+                                dormantItemView(agent: p.agent, text: p.text)
+                            }
+                        }
+                        .padding(.leading, IslandGeometry.dormantNotchPad)
+                        .padding(.trailing, IslandGeometry.dormantOuterPad)
+                        .frame(width: wingW, height: size.height, alignment: .leading)
+                    }
+                    .frame(width: size.width, height: size.height)
+                } else {
+                    HStack(spacing: IslandGeometry.dormantItemSpacing) {
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 5.5, height: 5.5)
+                            .shadow(color: dotColor.opacity(0.8), radius: 3)
+                        ForEach(Array(rule.parts.enumerated()), id: \.offset) { _, p in
+                            dormantItemView(agent: p.agent, text: p.text)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                    .padding(.bottom, 3)
+                }
+            }
+
+            if !notch.hasNotch {
+                Capsule()
+                    .fill(LinearGradient(
+                        colors: [Palette.blue.opacity(0.6), Palette.violet.opacity(0.9), Palette.peach.opacity(0.85)],
+                        startPoint: .leading, endPoint: .trailing
+                    ))
+                    .frame(width: 28, height: 2)
+                    .opacity(breathe ? 0.92 : 0.35)
+                    .shadow(color: Palette.violet.opacity(0.75), radius: 4, y: 0)
+                    .padding(.bottom, 3)
+            }
         }
-        .frame(width: IslandGeometry.notchSize.width, height: IslandGeometry.notchSize.height)
+        .frame(width: size.width, height: size.height)
         .contentShape(Rectangle())
         .onTapGesture { machine.clickIsland() }
+    }
+
+    private func dormantItemView(agent: String, text: String) -> some View {
+        HStack(spacing: 4) {
+            ToolGlyph(agent: agent, size: 12)
+            Text(text)
+                .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                .foregroundStyle(agentColor(agent))
+                .lineLimit(1)
+                .fixedSize()
+        }
     }
 
     // MARK: Peek / Ambient Pill Layer (344 × 36 pt)
@@ -1569,14 +1812,39 @@ struct DropdownView: View {
 @MainActor
 final class IslandTrackingHostView: NSView {
     weak var machine: IslandStateMachine?
+    weak var model: Model?
     private var tracking: NSTrackingArea?
+    private var isPointerInsideHitRect: Bool = false
+
+    func currentHitRect() -> NSRect {
+        guard let machine else { return .zero }
+        let activeCount = (model?.snap?.agents ?? [])
+            .filter { hasQuota($0) && machine.activeAgents.contains($0.agent) }
+            .count
+        let dormantCount = TitleRule(model?.snap).parts.count
+        return IslandGeometry.hitRect(
+            in: bounds,
+            state: machine.state,
+            mode: machine.layoutMode,
+            tab: machine.tab,
+            activeCount: activeCount,
+            dormantPartCount: dormantCount,
+            notch: machine.notch
+        )
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = superview != nil ? convert(point, from: superview) : point
+        guard currentHitRect().contains(local) else { return nil }
+        return super.hitTest(point)
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
         let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            rect: currentHitRect(),
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways],
             owner: self,
             userInfo: nil
         )
@@ -1584,20 +1852,43 @@ final class IslandTrackingHostView: NSView {
         tracking = area
     }
 
+    func handlePointerMove(pointInView p: CGPoint) {
+        let rect = currentHitRect()
+        let inside = rect.contains(p)
+        if inside {
+            let nx = max(0, min(1, (p.x - rect.minX) / max(1, rect.width)))
+            let ny = max(0, min(1, 1.0 - ((p.y - rect.minY) / max(1, rect.height))))
+            machine?.pointerNorm = CGPoint(x: nx, y: ny)
+            if !isPointerInsideHitRect {
+                isPointerInsideHitRect = true
+                machine?.mouseEntered()
+            }
+        } else {
+            if isPointerInsideHitRect {
+                isPointerInsideHitRect = false
+                machine?.mouseExited()
+            }
+            if machine?.state == .dormant {
+                let notchCenter = CGPoint(x: bounds.midX, y: bounds.maxY - IslandGeometry.notchSize.height / 2)
+                let dist = hypot(p.x - notchCenter.x, p.y - notchCenter.y)
+                machine?.updateProximity(distance: dist)
+            }
+        }
+    }
+
     override func mouseEntered(with event: NSEvent) {
-        machine?.mouseEntered()
+        let p = convert(event.locationInWindow, from: nil)
+        handlePointerMove(pointInView: p)
     }
 
     override func mouseExited(with event: NSEvent) {
-        machine?.mouseExited()
+        let p = convert(event.locationInWindow, from: nil)
+        handlePointerMove(pointInView: p)
     }
 
     override func mouseMoved(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        guard bounds.width > 0, bounds.height > 0 else { return }
-        let nx = max(0, min(1, p.x / bounds.width))
-        let ny = max(0, min(1, 1.0 - (p.y / bounds.height)))
-        machine?.pointerNorm = CGPoint(x: nx, y: ny)
+        handlePointerMove(pointInView: p)
     }
 }
 
@@ -1605,8 +1896,35 @@ final class IslandTrackingHostView: NSView {
 final class DynamicIslandPanelController {
     static let shared = DynamicIslandPanelController()
     private var panel: NSPanel?
+    private var hostView: IslandTrackingHostView?
     let machine = IslandStateMachine(initialState: .dormant)
     private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private var cancellables: Set<AnyCancellable> = []
+
+    private func syncPointer() {
+        guard let panel, let host = hostView else { return }
+        let loc = NSEvent.mouseLocation
+        let ptInPanel = CGPoint(x: loc.x - panel.frame.minX, y: loc.y - panel.frame.minY)
+        let inside = host.currentHitRect().contains(ptInPanel)
+        if panel.ignoresMouseEvents == inside {
+            panel.ignoresMouseEvents = !inside
+        }
+        host.handlePointerMove(pointInView: ptInPanel)
+    }
+
+    private func updateScreenGeometry(maxW: CGFloat = 720, maxH: CGFloat = 380) {
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        let screenFrame = screen?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        var centerX = screenFrame.midX
+        if let s = screen, let left = s.auxiliaryTopLeftArea, let right = s.auxiliaryTopRightArea {
+            centerX = (left.maxX + right.minX) / 2
+        }
+        machine.notch = NotchMetrics.from(screen: screen)
+        let rect = NSRect(x: centerX - maxW / 2, y: screenFrame.maxY - maxH, width: maxW, height: maxH)
+        panel?.setFrame(rect, display: true)
+        hostView?.updateTrackingAreas()
+    }
 
     func install(model: Model) {
         guard panel == nil else { return }
@@ -1618,6 +1936,7 @@ final class DynamicIslandPanelController {
         if let s = screen, let left = s.auxiliaryTopLeftArea, let right = s.auxiliaryTopRightArea {
             centerX = (left.maxX + right.minX) / 2
         }
+        machine.notch = NotchMetrics.from(screen: screen)
         let rect = NSRect(x: centerX - maxW / 2, y: screenFrame.maxY - maxH, width: maxW, height: maxH)
 
         let p = NSPanel(
@@ -1631,10 +1950,11 @@ final class DynamicIslandPanelController {
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = false
-        p.ignoresMouseEvents = false
+        p.ignoresMouseEvents = true
 
         let host = IslandTrackingHostView(frame: NSRect(x: 0, y: 0, width: maxW, height: maxH))
         host.machine = machine
+        host.model = model
         let swiftUIView = NSHostingView(rootView:
             DynamicIslandView(model: model, machine: machine) {
                 TopWindow.show(model)
@@ -1647,16 +1967,38 @@ final class DynamicIslandPanelController {
         p.contentView = host
         p.orderFrontRegardless()
         panel = p
+        hostView = host
 
-        // Proximity glow monitor (<155pt from notch center)
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, let panel = self.panel else { return }
-                let loc = NSEvent.mouseLocation
-                let notchCenter = CGPoint(x: panel.frame.midX, y: panel.frame.maxY - 15)
-                let dist = hypot(loc.x - notchCenter.x, loc.y - notchCenter.y)
-                self.machine.updateProximity(distance: dist)
+        // Keep tracking rect and click-through in sync when island state, snapshot, or display changes
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.updateScreenGeometry()
+                self?.syncPointer()
             }
+            .store(in: &cancellables)
+        machine.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.hostView?.updateTrackingAreas()
+                self?.syncPointer()
+            }
+            .store(in: &cancellables)
+        model.$snap
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.hostView?.updateTrackingAreas()
+                self?.syncPointer()
+            }
+            .store(in: &cancellables)
+
+        // Hit-zone hover & click-through + proximity glow (<155pt, glow only)
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
+            Task { @MainActor in self?.syncPointer() }
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+            Task { @MainActor in self?.syncPointer() }
+            return event
         }
     }
 }
@@ -2079,6 +2421,111 @@ func runSelfTest(suite: String, fixture: String?) -> Int32 {
         }
         return printJSON(out)
 
+    case "island_hover":
+        guard let snap = loadSnap() else { return 1 }
+        let model = Model(fixed: snap)
+        let sm = IslandStateMachine(initialState: .dormant)
+        let host = IslandTrackingHostView(frame: NSRect(x: 0, y: 0, width: 720, height: 380))
+        host.machine = sm
+        host.model = model
+        let child = NSView(frame: host.bounds)
+        host.addSubview(child)
+        host.updateTrackingAreas()
+
+        let initialState = sm.state.rawValue
+        let dormRect = host.currentHitRect()
+        let outsideBelow = CGPoint(x: dormRect.midX, y: dormRect.minY - 100)
+        let outsideLeft = CGPoint(x: dormRect.minX - 100, y: dormRect.midY)
+        let insideDorm = CGPoint(x: dormRect.midX, y: dormRect.midY)
+
+        // S1: outside bar by 100pt does NOT expand (even when proximityGlow activates)
+        host.handlePointerMove(pointInView: outsideBelow)
+        let stateOutsideBelow = sm.state.rawValue
+        let proxOutsideBelow = sm.proximityGlow
+        host.handlePointerMove(pointInView: outsideLeft)
+        let stateOutsideLeft = sm.state.rawValue
+
+        // S3 (dormant): transparent area hitTest is nil; bar interior hitTest is non-nil
+        let hitOutDormBelowNil = host.hitTest(outsideBelow) == nil
+        let hitOutDormLeftNil = host.hitTest(outsideLeft) == nil
+        let hitInDormNonNil = host.hitTest(insideDorm) != nil
+
+        // S2: moving inside bar expands; hitRect grows to expanded size
+        host.handlePointerMove(pointInView: insideDorm)
+        let stateInsideBar = sm.state.rawValue
+        let expRect = host.currentHitRect()
+
+        // S3 (expanded): transparent corner hitTest is nil; expanded interior hitTest is non-nil
+        let outsideExpanded = CGPoint(x: 10, y: 10)
+        let insideExpanded = CGPoint(x: expRect.midX, y: expRect.midY)
+        let hitOutExpNil = host.hitTest(outsideExpanded) == nil
+        let hitInExpNonNil = host.hitTest(insideExpanded) != nil
+
+        // S2: leaving expanded hitRect triggers 240ms grace timer before retracting
+        host.handlePointerMove(pointInView: outsideExpanded)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        let stateDuringGrace = sm.state.rawValue
+        RunLoop.main.run(until: Date().addingTimeInterval(0.26))
+        let stateAfterGrace = sm.state.rawValue
+
+        // S4: dormant compact parts match TitleRule(snap)
+        let parts = TitleRule(snap).parts.map { ["agent": $0.agent, "text": $0.text] }
+
+        func rectArr(_ r: NSRect) -> [Double] { [r.origin.x, r.origin.y, r.size.width, r.size.height] }
+        let out: [String: Any] = [
+            "initial_state": initialState,
+            "dormant_hit_rect": rectArr(dormRect),
+            "expanded_hit_rect": rectArr(expRect),
+            "state_outside_below_100": stateOutsideBelow,
+            "state_outside_left_100": stateOutsideLeft,
+            "proximity_glow_outside_below_100": proxOutsideBelow,
+            "state_inside_bar": stateInsideBar,
+            "state_during_grace": stateDuringGrace,
+            "state_after_grace": stateAfterGrace,
+            "hit_outside_dormant_below_nil": hitOutDormBelowNil,
+            "hit_outside_dormant_left_nil": hitOutDormLeftNil,
+            "hit_inside_dormant_non_nil": hitInDormNonNil,
+            "hit_outside_expanded_nil": hitOutExpNil,
+            "hit_inside_expanded_non_nil": hitInExpNonNil,
+            "dormant_parts": parts,
+        ]
+        return printJSON(out)
+
+    case "notch_dormant":
+        guard let snap = loadSnap() else { return 1 }
+        let model = Model(fixed: snap)
+        let notch = NotchMetrics(width: 208, height: 37.5)
+        let sm = IslandStateMachine(initialState: .dormant, notch: notch)
+        let host = IslandTrackingHostView(frame: NSRect(x: 0, y: 0, width: 720, height: 380))
+        host.machine = sm
+        host.model = model
+        let child = NSView(frame: host.bounds)
+        host.addSubview(child)
+        host.updateTrackingAreas()
+
+        let parts = TitleRule(snap).parts
+        let split = IslandGeometry.splitDormantParts(parts)
+        let layout = IslandGeometry.dormantItemFrames(in: host.bounds, parts: parts, notch: notch)
+
+        let notchCenter = CGPoint(x: layout.notchRect.midX, y: layout.notchRect.midY)
+        let leftWingPt = CGPoint(x: layout.barRect.minX + 20, y: layout.barRect.midY)
+        let rightWingPt = CGPoint(x: layout.barRect.maxX - 20, y: layout.barRect.midY)
+        let outsideBelow = CGPoint(x: layout.barRect.midX, y: layout.barRect.minY - 100)
+
+        func rectArr(_ r: NSRect) -> [Double] { [r.origin.x, r.origin.y, r.size.width, r.size.height] }
+        let out: [String: Any] = [
+            "bar_rect": rectArr(layout.barRect),
+            "notch_rect": rectArr(layout.notchRect),
+            "left_items": split.left.map { ["agent": $0.agent, "text": $0.text] },
+            "right_items": split.right.map { ["agent": $0.agent, "text": $0.text] },
+            "item_frames": layout.items.map { ["agent": $0.agent, "text": $0.text, "rect": rectArr($0.rect)] },
+            "hit_notch_center_non_nil": host.hitTest(notchCenter) != nil,
+            "hit_left_wing_non_nil": host.hitTest(leftWingPt) != nil,
+            "hit_right_wing_non_nil": host.hitTest(rightWingPt) != nil,
+            "hit_outside_below_100_nil": host.hitTest(outsideBelow) == nil,
+        ]
+        return printJSON(out)
+
     default:
         return 2
     }
@@ -2113,9 +2560,10 @@ func renderPreview(dir: String, fixture: String?) -> Int32 {
         mode: IslandLayoutMode = .radial,
         tab: IslandTab = .quotas,
         agents: Set<String> = ["cc", "cx", "gm"],
+        notch: NotchMetrics = .none,
         name: String
     ) -> Bool {
-        let m = IslandStateMachine(initialState: state)
+        let m = IslandStateMachine(initialState: state, notch: notch)
         m.layoutMode = mode
         m.tab = tab
         m.activeAgents = agents
@@ -2133,6 +2581,7 @@ func renderPreview(dir: String, fixture: String?) -> Int32 {
         && save(TopWindowView(model: model).frame(width: 1280).fixedSize(horizontal: false, vertical: true),
                 "window.png")
         && renderIsland(state: .dormant, name: "island-dormant.png")
+        && renderIsland(state: .dormant, notch: NotchMetrics(width: 208, height: 37.5), name: "island-dormant-notch.png")
         && renderIsland(state: .peek, name: "island-peek.png")
         && renderIsland(state: .expanded, mode: .radial, tab: .quotas, agents: ["cc", "cx", "gm"], name: "island-radial-3.png")
         && renderIsland(state: .expanded, mode: .radial, tab: .quotas, agents: ["cc", "cx"], name: "island-radial-2.png")
