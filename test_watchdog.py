@@ -1216,6 +1216,120 @@ class BDD(Base):
         self.assertIn("auxiliaryTopLeftArea", sw)
         self.assertIn("auxiliaryTopRightArea", sw)
 
+    def test_AGENTS_494_S1_distance_tiers_and_glow_params(self):
+        d = self.bar_self_test("island_glow")
+        # 200pt -> Dormant
+        self.assertEqual(d["dist_200"]["state"], "dormant")
+        self.assertAlmostEqual(d["dist_200"]["glow_opacity"], 0.0, places=2)
+        self.assertAlmostEqual(d["dist_200"]["glow_scale"], 0.70, places=2)
+        self.assertTrue(d["dist_200"]["sliver_active"])
+
+        # 100pt -> Proximity (still dormant, glow 0.38, scale 0.70)
+        self.assertEqual(d["dist_100"]["state"], "dormant")
+        self.assertAlmostEqual(d["dist_100"]["glow_opacity"], 0.38, places=2)
+        self.assertAlmostEqual(d["dist_100"]["glow_scale"], 0.70, places=2)
+        self.assertTrue(d["dist_100"]["sliver_active"])
+
+        # 30pt inside hitRect (hoverPeek) -> Peek (glow 0.55, scale 0.95, sliver faded out)
+        self.assertEqual(d["dist_30_peek"]["state"], "peek")
+        self.assertAlmostEqual(d["dist_30_peek"]["glow_opacity"], 0.55, places=2)
+        self.assertAlmostEqual(d["dist_30_peek"]["glow_scale"], 0.95, places=2)
+        self.assertFalse(d["dist_30_peek"]["sliver_active"])
+
+        # 30pt inside hitRect (hoverAuto) -> Expanded (glow 0.92, scale 1.48, sliver hidden)
+        self.assertEqual(d["dist_30_expanded"]["state"], "expanded")
+        self.assertAlmostEqual(d["dist_30_expanded"]["glow_opacity"], 0.92, places=2)
+        self.assertAlmostEqual(d["dist_30_expanded"]["glow_scale"], 1.48, places=2)
+        self.assertFalse(d["dist_30_expanded"]["sliver_active"])
+
+    def test_AGENTS_494_S2_proximity_does_not_expand_and_passes_through(self):
+        d = self.bar_self_test("island_glow")
+        self.assertEqual(d["dist_100"]["state"], "dormant")
+        self.assertTrue(d["dist_100"]["hit_test_nil"])
+        # Even at 30pt directly below notch (outside hitRect), state must stay dormant
+        self.assertEqual(d["dist_30_outside"]["state"], "dormant")
+        self.assertAlmostEqual(d["dist_30_outside"]["glow_opacity"], 0.38, places=2)
+        self.assertTrue(d["dist_30_outside"]["hit_test_nil"])
+
+        sw = self.bar_swift()
+        m_sliver = re.search(r"struct NotchBreathingSliver: View \{.*?^\}", sw, re.S | re.M)
+        self.assertIsNotNone(m_sliver, "NotchBreathingSliver struct not found")
+        self.assertIn(".allowsHitTesting(false)", m_sliver.group(0))
+
+        m_glow = re.search(r"struct HorizonGlowView: View \{.*?^\}", sw, re.S | re.M)
+        self.assertIsNotNone(m_glow, "HorizonGlowView struct not found")
+        self.assertIn(".allowsHitTesting(false)", m_glow.group(0))
+        self.assertIn("420", m_glow.group(0))
+        self.assertIn("120", m_glow.group(0))
+        self.assertIn("blur(radius: 22)", m_glow.group(0))
+
+    def test_AGENTS_494_S3_no_emerald_dot_in_normal_state_red_only_on_error(self):
+        d = self.bar_self_test("island_glow")
+        self.assertFalse(d["normal_shows_status_dot"])
+        self.assertIsNone(d["normal_status_dot_hex"])
+        self.assertTrue(d["error_shows_status_dot"])
+        self.assertEqual(d["error_status_dot_hex"], "F87171")
+
+        sw = self.bar_swift()
+        m_dormant = re.search(r"private var dormantLayer: some View \{.*?private func dormantItemView", sw, re.S)
+        self.assertIsNotNone(m_dormant, "dormantLayer not found")
+        self.assertNotIn("rule.dot", m_dormant.group(0), "dormantLayer must not use rule.dot (green dot)")
+        self.assertNotIn("Palette.emerald", m_dormant.group(0), "dormantLayer must not use Palette.emerald")
+
+        m_peek = re.search(r"private var peekLayer: some View \{.*?private var expandedLayer", sw, re.S)
+        self.assertIsNotNone(m_peek, "peekLayer not found")
+        self.assertNotIn("Palette.emerald", m_peek.group(0), "peekLayer must not render emerald dot")
+
+        m_exp = re.search(r"private var expandedLayer: some View \{.*?// Mode & Tab switcher", sw, re.S)
+        self.assertIsNotNone(m_exp, "expandedLayer header not found")
+        self.assertNotIn("Palette.emerald", m_exp.group(0), "expandedLayer header must not render emerald dot")
+
+    def test_AGENTS_494_S4_sliver_geometry_breathing_and_pause(self):
+        d = self.bar_self_test("island_glow")
+        # Notch (208 x 37.5) sliver centered on notch and 3pt above notch bottom
+        nx, ny, nw, nh = d["notch_rect"]
+        sx, sy, sw_min, sh = d["sliver_notch_min_rect"]
+        sx_max, sy_max, sw_max, sh_max = d["sliver_notch_max_rect"]
+        self.assertAlmostEqual(sx + sw_min / 2.0, nx + nw / 2.0, places=2)
+        self.assertAlmostEqual(sx_max + sw_max / 2.0, nx + nw / 2.0, places=2)
+        self.assertAlmostEqual(sy - ny, 3.0, places=2)
+        self.assertAlmostEqual(sy_max - ny, 3.0, places=2)
+        self.assertAlmostEqual(sw_min, 22.0, places=2)
+        self.assertAlmostEqual(sw_max, 38.0, places=2)
+        self.assertAlmostEqual(sh, 2.0, places=2)
+        self.assertAlmostEqual(sh_max, 2.0, places=2)
+
+        # Breathing parameters: 3.4s period, opacity 0.32 <-> 0.85, fades to 0 when non-dormant
+        self.assertAlmostEqual(d["sliver_period_s"], 3.4, places=2)
+        self.assertAlmostEqual(d["sliver_min_opacity"], 0.32, places=2)
+        self.assertAlmostEqual(d["sliver_max_opacity"], 0.85, places=2)
+        self.assertAlmostEqual(d["sliver_non_dormant_opacity"], 0.0, places=2)
+        self.assertAlmostEqual(d["sliver_fade_out_s"], 0.25, places=2)
+
+        # Both notch and non-notch render NotchBreathingSliver; animation paused when not dormant
+        sw = self.bar_swift()
+        m_dormant = re.search(r"private var dormantLayer: some View \{.*?private func dormantItemView", sw, re.S)
+        self.assertIsNotNone(m_dormant)
+        self.assertIn("NotchBreathingSliver(", m_dormant.group(0))
+        self.assertNotIn("if !notch.hasNotch {\n                Capsule()", m_dormant.group(0))
+
+        m_sliver = re.search(r"struct NotchBreathingSliver: View \{.*?^\}", sw, re.S | re.M)
+        self.assertIsNotNone(m_sliver)
+        self.assertIn("TimelineView(.animation(paused:", m_sliver.group(0))
+
+    def test_AGENTS_494_S5_preview_includes_proximity(self):
+        out_dir = os.path.join(self.d, "preview_494")
+        repo = os.path.dirname(os.path.abspath(__file__))
+        fx = os.path.join(repo, "menubar", "fixture-snapshot.json")
+        r = subprocess.run([self.bar_bin(), "--render-preview", out_dir, "--fixture", fx],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for name in ("island-dormant.png", "island-dormant-notch.png",
+                     "island-proximity.png", "island-radial-3.png"):
+            p = os.path.join(out_dir, name)
+            self.assertTrue(os.path.exists(p), f"missing {name}")
+            self.assertGreater(os.path.getsize(p), 1000, f"empty {name}")
+
 
 if __name__ == "__main__":
     unittest.main()
