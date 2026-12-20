@@ -298,6 +298,23 @@ enum IslandGeometry {
     static let dormantNotchPad: CGFloat = 10
     static let dormantDotSlotWidth: CGFloat = 14
 
+    static let sliverMinWidth: CGFloat = 22
+    static let sliverMaxWidth: CGFloat = 38
+    static let sliverHeight: CGFloat = 2
+    static let sliverBottomInset: CGFloat = 3
+    static let sliverPeriodSeconds: Double = 3.4
+    static let sliverMinOpacity: Double = 0.32
+    static let sliverMaxOpacity: Double = 0.85
+    static let sliverFadeOutSeconds: Double = 0.25
+
+    static func sliverFrame(in bounds: NSRect, width: CGFloat, notch: NotchMetrics) -> NSRect {
+        let h = notch.hasNotch ? notch.height : notchSize.height
+        let notchBottomY = bounds.height - h
+        let x = bounds.midX - width / 2
+        let y = notchBottomY + sliverBottomInset
+        return NSRect(x: x, y: y, width: width, height: sliverHeight)
+    }
+
     static func innerBottomRadius(for state: IslandState) -> CGFloat {
         switch state {
         case .dormant: return 14
@@ -473,6 +490,39 @@ enum IslandGeometry {
     }
 }
 
+enum IslandGlowMetrics {
+    static func sliverState(phase: Double, isDormant: Bool) -> (width: CGFloat, opacity: Double) {
+        let u = phase - floor(phase)
+        let half = u <= 0.5 ? (u * 2.0) : ((1.0 - u) * 2.0)
+        let eased = 0.5 - 0.5 * cos(half * .pi)
+        let w = IslandGeometry.sliverMinWidth
+            + (IslandGeometry.sliverMaxWidth - IslandGeometry.sliverMinWidth) * CGFloat(eased)
+        let op = isDormant
+            ? (IslandGeometry.sliverMinOpacity
+               + (IslandGeometry.sliverMaxOpacity - IslandGeometry.sliverMinOpacity) * eased)
+            : 0.0
+        return (w, op)
+    }
+
+    static func horizonGlowScale(for state: IslandState) -> CGFloat {
+        switch state {
+        case .dormant: return 0.70
+        case .peek: return 0.95
+        case .expanded: return 1.48
+        }
+    }
+}
+
+enum IslandStatusIndicator {
+    static func showsDot(error: String?) -> Bool {
+        error != nil
+    }
+
+    static func dotHex(error: String?) -> String? {
+        error != nil ? "F87171" : nil
+    }
+}
+
 struct GaugeMetrics {
     let agent: String
     let title: String
@@ -626,12 +676,17 @@ final class IslandStateMachine: ObservableObject {
     init(initialState: IslandState = .dormant, notch: NotchMetrics = .none) {
         self.state = initialState
         self.notch = notch
-        if initialState == .expanded {
+        if initialState == .peek {
+            self.proximityGlow = 0.55
+        } else if initialState == .expanded {
             self.contentRevealed = true
             self.arcFillProgress = 1
             self.proximityGlow = 0.92
         }
     }
+
+    var horizonGlowOpacity: Double { proximityGlow }
+    var horizonGlowScale: CGFloat { IslandGlowMetrics.horizonGlowScale(for: state) }
 
     func updateProximity(distance: CGFloat) {
         guard state == .dormant else { return }
@@ -1218,6 +1273,69 @@ struct SwipeToSyncPill: View {
     }
 }
 
+// MARK: - Two-Layer Island Glow (Layer 1: Breathing Sliver, Layer 2: Horizon Glow)
+
+struct NotchBreathingSliver: View {
+    let isDormant: Bool
+
+    private let sliverGradient = LinearGradient(
+        colors: [
+            Color(red: 130/255, green: 170/255, blue: 255/255, opacity: 0),
+            Color(red: 185/255, green: 170/255, blue: 255/255, opacity: 0.80),
+            Color(red: 255/255, green: 195/255, blue: 165/255, opacity: 0.85),
+            Color(red: 130/255, green: 170/255, blue: 255/255, opacity: 0),
+        ],
+        startPoint: .leading,
+        endPoint: .trailing
+    )
+
+    var body: some View {
+        TimelineView(.animation(paused: !isDormant || previewMode)) { context in
+            let phase: Double = previewMode
+                ? 0.5
+                : (context.date.timeIntervalSinceReferenceDate / IslandGeometry.sliverPeriodSeconds)
+            let st = IslandGlowMetrics.sliverState(phase: phase, isDormant: isDormant)
+            Capsule()
+                .fill(sliverGradient)
+                .frame(width: st.width, height: IslandGeometry.sliverHeight)
+                .opacity(st.opacity)
+        }
+        .padding(.bottom, IslandGeometry.sliverBottomInset)
+        .allowsHitTesting(false)
+        .animation(.easeInOut(duration: IslandGeometry.sliverFadeOutSeconds), value: isDormant)
+    }
+}
+
+struct HorizonGlowView: View {
+    let opacity: Double
+    let scale: CGFloat
+
+    private let glowGradient = EllipticalGradient(
+        stops: [
+            .init(color: Color(red: 255/255, green: 198/255, blue: 165/255, opacity: 0.48), location: 0.0),
+            .init(color: Color(red: 148/255, green: 130/255, blue: 255/255, opacity: 0.38), location: 0.32),
+            .init(color: Color(red: 75/255, green: 118/255, blue: 255/255, opacity: 0.16), location: 0.58),
+            .init(color: Color.clear, location: 0.78),
+        ],
+        center: UnitPoint(x: 0.5, y: 0.2),
+        startRadiusFraction: 0,
+        endRadiusFraction: 1.0
+    )
+
+    var body: some View {
+        Ellipse()
+            .fill(glowGradient)
+            .frame(width: 420, height: 120)
+            .offset(y: -12)
+            .blur(radius: 22)
+            .scaleEffect(scale)
+            .opacity(opacity)
+            .allowsHitTesting(false)
+            .animation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.48), value: opacity)
+            .animation(.timingCurve(0.22, 1.18, 0.36, 1.0, duration: 0.60), value: scale)
+    }
+}
+
 // MARK: - Dynamic Island View (Persistent Hierarchy)
 
 struct DynamicIslandView: View {
@@ -1225,7 +1343,6 @@ struct DynamicIslandView: View {
     @ObservedObject var machine: IslandStateMachine
     var openTop: () -> Void = {}
     @Namespace private var islandNamespace
-    @State private var breathe = false
 
     private var activeQuotaAgents: [Agent] {
         (model.snap?.agents ?? []).filter { hasQuota($0) && machine.activeAgents.contains($0.agent) }
@@ -1253,23 +1370,11 @@ struct DynamicIslandView: View {
         let innerR = IslandGeometry.innerBottomRadius(for: machine.state)
 
         ZStack(alignment: .top) {
-            // Atmospheric horizon glow behind notch
-            RadialGradient(
-                colors: [
-                    Color(hex: 0xFFC6A5, alpha: 0.85),
-                    Color(hex: 0x9482FF, alpha: 0.65),
-                    Color(hex: 0x4B76FF, alpha: 0.35),
-                    Color.clear,
-                ],
-                center: .top,
-                startRadius: 8,
-                endRadius: 190
+            // Layer 2: Horizon glow behind notch
+            HorizonGlowView(
+                opacity: machine.horizonGlowOpacity,
+                scale: machine.horizonGlowScale
             )
-            .frame(width: targetSize.width * 0.92, height: isExpanded ? 110 : 54)
-            .blur(radius: 22)
-            .scaleEffect(isExpanded ? 1.48 : 0.7)
-            .opacity(machine.proximityGlow)
-            .allowsHitTesting(false)
 
             // Rex Outer Double Glass Frame + Inner Morphing Island Shell
             rexOuterContainer(isExpanded: isExpanded) {
@@ -1323,13 +1428,6 @@ struct DynamicIslandView: View {
         }
         .foregroundStyle(Palette.textPrimary)
         .environment(\.colorScheme, .dark)
-        .onAppear {
-            if !previewMode {
-                withAnimation(.easeInOut(duration: 2.8).repeatForever(autoreverses: true)) {
-                    breathe = true
-                }
-            }
-        }
     }
 
     @ViewBuilder
@@ -1365,7 +1463,7 @@ struct DynamicIslandView: View {
         let rule = TitleRule(model.snap)
         let notch = machine.notch
         let size = IslandGeometry.dormantSize(partCount: rule.parts.count, notch: notch)
-        let dotColor = model.error == nil ? rule.dot : Palette.red
+        let showErrDot = IslandStatusIndicator.showsDot(error: model.error)
 
         return ZStack(alignment: .bottom) {
             if !rule.parts.isEmpty {
@@ -1373,12 +1471,14 @@ struct DynamicIslandView: View {
                     let split = IslandGeometry.splitDormantParts(rule.parts)
                     let wingW = IslandGeometry.dormantWingWidth(partCount: rule.parts.count)
                     HStack(spacing: 0) {
-                        // Left wing: status dot + left providers, right-aligned beside notch
+                        // Left wing: left providers (error red dot only when model.error != nil), right-aligned beside notch
                         HStack(spacing: IslandGeometry.dormantItemSpacing) {
-                            Circle()
-                                .fill(dotColor)
-                                .frame(width: 5.5, height: 5.5)
-                                .shadow(color: dotColor.opacity(0.8), radius: 3)
+                            if showErrDot {
+                                Circle()
+                                    .fill(Palette.red)
+                                    .frame(width: 5.5, height: 5.5)
+                                    .shadow(color: Palette.red.opacity(0.8), radius: 3)
+                            }
                             ForEach(Array(split.left.enumerated()), id: \.offset) { _, p in
                                 dormantItemView(agent: p.agent, text: p.text)
                             }
@@ -1404,10 +1504,12 @@ struct DynamicIslandView: View {
                     .frame(width: size.width, height: size.height)
                 } else {
                     HStack(spacing: IslandGeometry.dormantItemSpacing) {
-                        Circle()
-                            .fill(dotColor)
-                            .frame(width: 5.5, height: 5.5)
-                            .shadow(color: dotColor.opacity(0.8), radius: 3)
+                        if showErrDot {
+                            Circle()
+                                .fill(Palette.red)
+                                .frame(width: 5.5, height: 5.5)
+                                .shadow(color: Palette.red.opacity(0.8), radius: 3)
+                        }
                         ForEach(Array(rule.parts.enumerated()), id: \.offset) { _, p in
                             dormantItemView(agent: p.agent, text: p.text)
                         }
@@ -1418,17 +1520,8 @@ struct DynamicIslandView: View {
                 }
             }
 
-            if !notch.hasNotch {
-                Capsule()
-                    .fill(LinearGradient(
-                        colors: [Palette.blue.opacity(0.6), Palette.violet.opacity(0.9), Palette.peach.opacity(0.85)],
-                        startPoint: .leading, endPoint: .trailing
-                    ))
-                    .frame(width: 28, height: 2)
-                    .opacity(breathe ? 0.92 : 0.35)
-                    .shadow(color: Palette.violet.opacity(0.75), radius: 4, y: 0)
-                    .padding(.bottom, 3)
-            }
+            // Layer 1: Dormant Breathing Sliver (both notched and non-notched screens)
+            NotchBreathingSliver(isDormant: machine.state == .dormant)
         }
         .frame(width: size.width, height: size.height)
         .contentShape(Rectangle())
@@ -1451,10 +1544,12 @@ struct DynamicIslandView: View {
         let maxPct = maxLoadPercent(model.snap, activeAgents: machine.activeAgents)
         let spend = model.snap.map { filteredSpend($0, activeAgents: machine.activeAgents) }
         return HStack(spacing: 8) {
-            Circle()
-                .fill(model.error == nil ? Palette.emerald : Palette.red)
-                .frame(width: 6.5, height: 6.5)
-                .shadow(color: Palette.emerald.opacity(0.8), radius: 4)
+            if IslandStatusIndicator.showsDot(error: model.error) {
+                Circle()
+                    .fill(Palette.red)
+                    .frame(width: 6.5, height: 6.5)
+                    .shadow(color: Palette.red.opacity(0.8), radius: 4)
+            }
             Text("mata")
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(Palette.textPrimary)
@@ -1484,10 +1579,12 @@ struct DynamicIslandView: View {
             // Header (no close button per Anti-Slop rules)
             HStack(spacing: 10) {
                 HStack(spacing: 7) {
-                    Circle()
-                        .fill(model.error == nil ? Palette.emerald : Palette.red)
-                        .frame(width: 6.5, height: 6.5)
-                        .shadow(color: (model.error == nil ? Palette.emerald : Palette.red).opacity(0.8), radius: 5)
+                    if IslandStatusIndicator.showsDot(error: model.error) {
+                        Circle()
+                            .fill(Palette.red)
+                            .frame(width: 6.5, height: 6.5)
+                            .shadow(color: Palette.red.opacity(0.8), radius: 5)
+                    }
                     Text("mata")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(Palette.textPrimary)
@@ -1869,7 +1966,10 @@ final class IslandTrackingHostView: NSView {
                 machine?.mouseExited()
             }
             if machine?.state == .dormant {
-                let notchCenter = CGPoint(x: bounds.midX, y: bounds.maxY - IslandGeometry.notchSize.height / 2)
+                let notchH = (machine?.notch.hasNotch == true)
+                    ? (machine?.notch.height ?? IslandGeometry.notchSize.height)
+                    : IslandGeometry.notchSize.height
+                let notchCenter = CGPoint(x: bounds.midX, y: bounds.maxY - notchH / 2)
                 let dist = hypot(p.x - notchCenter.x, p.y - notchCenter.y)
                 machine?.updateProximity(distance: dist)
             }
@@ -2526,6 +2626,105 @@ func runSelfTest(suite: String, fixture: String?) -> Int32 {
         ]
         return printJSON(out)
 
+    case "island_glow":
+        guard let snap = loadSnap() else { return 1 }
+        let model = Model(fixed: snap)
+        let notch = NotchMetrics(width: 208, height: 37.5)
+        let sm = IslandStateMachine(initialState: .dormant, notch: notch)
+        let host = IslandTrackingHostView(frame: NSRect(x: 0, y: 0, width: 720, height: 380))
+        host.machine = sm
+        host.model = model
+        let child = NSView(frame: host.bounds)
+        host.addSubview(child)
+        host.updateTrackingAreas()
+
+        let notchCenter = CGPoint(x: host.bounds.midX, y: host.bounds.maxY - notch.height / 2)
+        let pt200 = CGPoint(x: notchCenter.x, y: notchCenter.y - 200)
+        let pt100 = CGPoint(x: notchCenter.x, y: notchCenter.y - 100)
+        let pt30Outside = CGPoint(x: notchCenter.x, y: notchCenter.y - 30)
+        let pt30Inside = CGPoint(x: notchCenter.x + 30, y: notchCenter.y)
+
+        // 200pt -> Dormant
+        host.handlePointerMove(pointInView: pt200)
+        let d200: [String: Any] = [
+            "state": sm.state.rawValue,
+            "glow_opacity": sm.horizonGlowOpacity,
+            "glow_scale": Double(sm.horizonGlowScale),
+            "sliver_active": sm.state == .dormant,
+            "hit_test_nil": host.hitTest(pt200) == nil,
+        ]
+
+        // 100pt -> Proximity (stays dormant, glow 0.38, scale 0.70)
+        host.handlePointerMove(pointInView: pt100)
+        let d100: [String: Any] = [
+            "state": sm.state.rawValue,
+            "glow_opacity": sm.horizonGlowOpacity,
+            "glow_scale": Double(sm.horizonGlowScale),
+            "sliver_active": sm.state == .dormant,
+            "hit_test_nil": host.hitTest(pt100) == nil,
+        ]
+
+        // 30pt directly below notch (still outside 37.5pt hitRect) -> stays dormant + proximity glow
+        host.handlePointerMove(pointInView: pt30Outside)
+        let d30Outside: [String: Any] = [
+            "state": sm.state.rawValue,
+            "glow_opacity": sm.horizonGlowOpacity,
+            "glow_scale": Double(sm.horizonGlowScale),
+            "hit_test_nil": host.hitTest(pt30Outside) == nil,
+        ]
+
+        // 30pt inside hitRect in hoverPeek mode -> Peek (glow 0.55, scale 0.95)
+        sm.hoverMode = .hoverPeek
+        host.handlePointerMove(pointInView: pt30Inside)
+        let d30Peek: [String: Any] = [
+            "state": sm.state.rawValue,
+            "glow_opacity": sm.horizonGlowOpacity,
+            "glow_scale": Double(sm.horizonGlowScale),
+            "sliver_active": sm.state == .dormant,
+        ]
+
+        // Reset to dormant and test 30pt inside hitRect in hoverAuto mode -> Expanded (glow 0.92, scale 1.48)
+        host.handlePointerMove(pointInView: pt200)
+        sm.retractNow()
+        sm.hoverMode = .hoverAuto
+        host.handlePointerMove(pointInView: pt30Inside)
+        let d30Expanded: [String: Any] = [
+            "state": sm.state.rawValue,
+            "glow_opacity": sm.horizonGlowOpacity,
+            "glow_scale": Double(sm.horizonGlowScale),
+            "sliver_active": sm.state == .dormant,
+        ]
+
+        // Sliver geometry & breathing params on notched screen (208 x 37.5)
+        let layout = IslandGeometry.dormantItemFrames(in: host.bounds, parts: TitleRule(snap).parts, notch: notch)
+        let minSt = IslandGlowMetrics.sliverState(phase: 0.0, isDormant: true)
+        let maxSt = IslandGlowMetrics.sliverState(phase: 0.5, isDormant: true)
+        let nonDormSt = IslandGlowMetrics.sliverState(phase: 0.5, isDormant: false)
+        let sliverMinRect = IslandGeometry.sliverFrame(in: host.bounds, width: minSt.width, notch: notch)
+        let sliverMaxRect = IslandGeometry.sliverFrame(in: host.bounds, width: maxSt.width, notch: notch)
+
+        func rectArr(_ r: NSRect) -> [Double] { [r.origin.x, r.origin.y, r.size.width, r.size.height] }
+        let out: [String: Any] = [
+            "dist_200": d200,
+            "dist_100": d100,
+            "dist_30_outside": d30Outside,
+            "dist_30_peek": d30Peek,
+            "dist_30_expanded": d30Expanded,
+            "normal_shows_status_dot": IslandStatusIndicator.showsDot(error: nil),
+            "normal_status_dot_hex": IslandStatusIndicator.dotHex(error: nil) as Any,
+            "error_shows_status_dot": IslandStatusIndicator.showsDot(error: "boom"),
+            "error_status_dot_hex": IslandStatusIndicator.dotHex(error: "boom") as Any,
+            "notch_rect": rectArr(layout.notchRect),
+            "sliver_notch_min_rect": rectArr(sliverMinRect),
+            "sliver_notch_max_rect": rectArr(sliverMaxRect),
+            "sliver_period_s": IslandGeometry.sliverPeriodSeconds,
+            "sliver_min_opacity": minSt.opacity,
+            "sliver_max_opacity": maxSt.opacity,
+            "sliver_non_dormant_opacity": nonDormSt.opacity,
+            "sliver_fade_out_s": IslandGeometry.sliverFadeOutSeconds,
+        ]
+        return printJSON(out)
+
     default:
         return 2
     }
@@ -2561,12 +2760,16 @@ func renderPreview(dir: String, fixture: String?) -> Int32 {
         tab: IslandTab = .quotas,
         agents: Set<String> = ["cc", "cx", "gm"],
         notch: NotchMetrics = .none,
+        proximity: Bool = false,
         name: String
     ) -> Bool {
         let m = IslandStateMachine(initialState: state, notch: notch)
         m.layoutMode = mode
         m.tab = tab
         m.activeAgents = agents
+        if state == .dormant && proximity {
+            m.updateProximity(distance: 100)
+        }
         let view = DynamicIslandView(model: model, machine: m)
             .padding(.horizontal, 28)
             .padding(.bottom, 32)
@@ -2582,6 +2785,8 @@ func renderPreview(dir: String, fixture: String?) -> Int32 {
                 "window.png")
         && renderIsland(state: .dormant, name: "island-dormant.png")
         && renderIsland(state: .dormant, notch: NotchMetrics(width: 208, height: 37.5), name: "island-dormant-notch.png")
+        && renderIsland(state: .dormant, proximity: true, name: "island-proximity.png")
+        && renderIsland(state: .dormant, notch: NotchMetrics(width: 208, height: 37.5), proximity: true, name: "island-proximity-notch.png")
         && renderIsland(state: .peek, name: "island-peek.png")
         && renderIsland(state: .expanded, mode: .radial, tab: .quotas, agents: ["cc", "cx", "gm"], name: "island-radial-3.png")
         && renderIsland(state: .expanded, mode: .radial, tab: .quotas, agents: ["cc", "cx"], name: "island-radial-2.png")
