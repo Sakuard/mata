@@ -968,6 +968,128 @@ class BDD(Base):
         self.assertIn("build.sh", calls)
         self.assertFalse(any(c.startswith("open") for c in calls), calls)
 
+    # ------------------------------------------------ WatchdogBar layout redesign (AGENTS-492)
+    _BAR_BIN = None
+
+    @classmethod
+    def bar_bin(cls):
+        repo = os.path.dirname(os.path.abspath(__file__))
+        sw = os.path.join(repo, "menubar", "WatchdogBar.swift")
+        bin_ = os.path.join(repo, "menubar", "WatchdogBar.app", "Contents", "MacOS", "WatchdogBar")
+        if cls._BAR_BIN and os.path.exists(cls._BAR_BIN):
+            return cls._BAR_BIN
+        needs_build = (not os.path.exists(bin_)) or (os.path.getmtime(bin_) < os.path.getmtime(sw))
+        if needs_build:
+            env = dict(os.environ, TMPDIR="/tmp", CLANG_MODULE_CACHE_PATH="/tmp/clang-module-cache")
+            r = subprocess.run(["/bin/sh", os.path.join(repo, "menubar", "build.sh")],
+                               env=env, capture_output=True, text=True)
+            if r.returncode != 0:
+                raise AssertionError(f"build.sh failed:\n{r.stdout}\n{r.stderr}")
+        cls._BAR_BIN = bin_
+        return bin_
+
+    def bar_swift(self):
+        repo = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(repo, "menubar", "WatchdogBar.swift")) as f:
+            return f.read()
+
+    def bar_self_test(self, suite):
+        repo = os.path.dirname(os.path.abspath(__file__))
+        fx = os.path.join(repo, "menubar", "fixture-snapshot.json")
+        r = subprocess.run([self.bar_bin(), "--self-test", suite, "--fixture", fx],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, f"--self-test {suite} failed:\n{r.stdout}\n{r.stderr}")
+        return json.loads(r.stdout)
+
+    def test_AGENTS_492_S1_anti_slop_rules(self):
+        sw = self.bar_swift()
+        for forbidden in (
+            "struct TagPill",
+            "struct SegmentBar",
+            '"API eq."',
+            'Text(ok ? "Active"',
+            'Image(systemName: "clock")',
+            'Image(systemName: "ticket")',
+            'HeaderIcon(icon: "xmark"',
+        ):
+            self.assertNotIn(forbidden, sw, f"Anti-Slop violation: found {forbidden}")
+        self.assertIn("case dormant", sw)
+
+    def test_AGENTS_492_S2_liquid_glass_tokens_and_layers(self):
+        sw = self.bar_swift()
+        for token in (
+            "0xE57A55", "0xEAB154", "0x34C3A4", "0x5B8CFF",
+            "0x34D399", "0x9B87FF", "0xFFBFA0", "0xF4F5F8",
+            "GlassEffectContainer", "glassEffect(", "UnevenRoundedRectangle",
+            "mata.island",
+        ):
+            self.assertIn(token, sw, f"Missing Liquid Glass token/layer: {token}")
+
+    def test_AGENTS_492_S3_c3n_responsive_geometry(self):
+        g = self.bar_self_test("geometry")
+        self.assertEqual(g["dormant"], [154, 31])
+        self.assertEqual(g["peek"], [344, 36])
+        self.assertEqual(g["radial_quotas_3"], [640, 312])
+        self.assertEqual(g["radial_quotas_2"], [506, 312])
+        self.assertEqual(g["radial_quotas_1"], [444, 256])
+        self.assertEqual(g["radial_quotas_0"], [420, 210])
+        self.assertEqual(g["radial_tickets"], [540, 318])
+        self.assertEqual(g["split_3"], [676, 298])
+        self.assertEqual(g["split_2"], [628, 268])
+        self.assertEqual(g["split_1"], [588, 248])
+
+    def test_AGENTS_492_S4_concentric_dual_ring_gauges(self):
+        d = self.bar_self_test("gauges")
+        self.assertEqual(d["cc"]["outer_7d"], 4.0)
+        self.assertEqual(d["cc"]["inner_5h"], 21.0)
+        self.assertEqual(d["cc"]["outer_hex"], "EAB154")
+        self.assertEqual(d["cc"]["inner_hex"], "E57A55")
+        self.assertEqual(d["cx"]["outer_7d"], 10.0)
+        self.assertEqual(d["cx"]["inner_5h"], 1.0)
+        self.assertEqual(d["cx"]["outer_hex"], "34C3A4")
+        self.assertEqual(d["gm"]["outer_7d"], 5.0)
+        self.assertEqual(d["gm"]["inner_5h"], 5.1)
+        self.assertEqual(d["gm"]["outer_hex"], "5B8CFF")
+
+    def test_AGENTS_492_S5_scrollable_tickets_and_subset_filter(self):
+        d = self.bar_self_test("tickets")
+        self.assertGreaterEqual(d["all_count"], 8)
+        self.assertAlmostEqual(d["top_fill"], 1.0, places=3)
+        self.assertGreaterEqual(d["min_fill"], 0.08)
+        self.assertLess(d["cc_only_total"], d["all_total"])
+        self.assertGreater(d["cc_only_count"], 0)
+        self.assertTrue(all(a == "cc" for a in d["cc_only_agents"]))
+
+    def test_AGENTS_492_S6_island_state_machine_and_grace_timer(self):
+        d = self.bar_self_test("state_machine")
+        self.assertEqual(d["initial"], "dormant")
+        self.assertAlmostEqual(d["proximity_glow"], 0.38, places=2)
+        self.assertEqual(d["after_enter_auto"], "expanded")
+        self.assertEqual(d["after_enter_peek"], "peek")
+        self.assertEqual(d["after_peek_click"], "expanded")
+        self.assertEqual(d["grace_ms"], 240)
+        self.assertEqual(d["during_grace"], "expanded")
+        self.assertEqual(d["after_grace"], "dormant")
+        self.assertEqual(d["after_cancelled_grace"], "expanded")
+        self.assertEqual(d["pinned_after_exit"], "expanded")
+
+    def test_AGENTS_492_S7_native_panel_and_preview_render(self):
+        sw = self.bar_swift()
+        for token in ("NSPanel", ".nonactivatingPanel", ".statusBar", "NSTrackingArea"):
+            self.assertIn(token, sw)
+        out_dir = os.path.join(self.d, "preview")
+        repo = os.path.dirname(os.path.abspath(__file__))
+        fx = os.path.join(repo, "menubar", "fixture-snapshot.json")
+        r = subprocess.run([self.bar_bin(), "--render-preview", out_dir, "--fixture", fx],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for name in ("dropdown.png", "window.png", "island-radial-3.png",
+                     "island-radial-1.png", "island-split-3.png", "island-tickets.png",
+                     "island-peek.png"):
+            p = os.path.join(out_dir, name)
+            self.assertTrue(os.path.exists(p), f"missing {name}")
+            self.assertGreater(os.path.getsize(p), 1000, f"empty {name}")
+
 
 if __name__ == "__main__":
     unittest.main()
