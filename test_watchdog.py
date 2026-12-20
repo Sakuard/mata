@@ -1,6 +1,7 @@
 """AGENTS-377 BDD tests. Fixtures only, temp dirs only."""
 import io
 import json
+import re
 import subprocess
 import os
 import shutil
@@ -1089,6 +1090,37 @@ class BDD(Base):
             p = os.path.join(out_dir, name)
             self.assertTrue(os.path.exists(p), f"missing {name}")
             self.assertGreater(os.path.getsize(p), 1000, f"empty {name}")
+
+    def test_AGENTS_492_S8_provider_logos(self):
+        sw = self.bar_swift()
+        # Letter-circle Glyph struct and SF Symbol provider fallbacks must be gone
+        self.assertNotIn("struct Glyph", sw)
+        self.assertNotIn("Glyph(provider:", sw)
+        self.assertNotIn('Image(systemName: "hurricane")', sw)
+        self.assertNotIn('Image(systemName: "sparkle")', sw)
+
+        # Tickets row uses ToolGlyph instead of a colored dot
+        m_ticket = re.search(r"func ticketRow\(_ r: SpendRow\).*?^\s{4}\}", sw, re.S | re.M)
+        self.assertIsNotNone(m_ticket, "ticketRow not found")
+        self.assertIn("ToolGlyph(agent: r.agent", m_ticket.group(0))
+        self.assertNotIn("Circle()", m_ticket.group(0))
+
+        # Header provider toggles use ToolGlyph instead of colored dots
+        m_toggle = re.search(r"machine\.toggleAgent\(a\.agent\).*?\.help\(\"Toggle \\\(toolTitle\(a\.agent\)\)\"\)", sw, re.S)
+        self.assertIsNotNone(m_toggle, "header provider toggle not found")
+        self.assertIn("ToolGlyph(agent: a.agent", m_toggle.group(0))
+        self.assertNotIn("Circle()", m_toggle.group(0))
+
+        # TopWindowView models section uses ToolGlyph for provider icons
+        m_models = re.search(r"func models\(_ s: Snapshot\).*?^\s{4}\}", sw, re.S | re.M)
+        self.assertIsNotNone(m_models, "TopWindowView.models not found")
+        self.assertIn("ToolGlyph(agent: prov", m_models.group(0))
+
+        # Runtime check: bundled PNG logos load for all 3 providers (agent & provider keys) and nil for strata
+        d = self.bar_self_test("logos")
+        for key in ("cc", "anthropic", "cx", "openai", "gm", "google"):
+            self.assertTrue(d.get(key), f"toolLogo({key!r}) did not load bundled PNG")
+        self.assertFalse(d.get("strata"), "strata should fall back without a PNG logo")
 
 
 if __name__ == "__main__":

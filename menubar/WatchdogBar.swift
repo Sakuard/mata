@@ -201,8 +201,23 @@ struct TitleRule {
 let iconName: String = NSImage(systemSymbolName: "dog.fill", accessibilityDescription: nil) != nil
     ? "dog.fill" : "pawprint.fill"
 
-func toolLogo(_ agent: String) -> NSImage? {
-    let name = agent == "cc" ? "claude" : agent == "cx" ? "openai" : agent == "gm" ? "antigravity" : nil
+func providerAgent(_ key: String) -> String? {
+    switch key.lowercased() {
+    case "cc", "anthropic": return "cc"
+    case "cx", "openai": return "cx"
+    case "gm", "google", "gemini", "antigravity": return "gm"
+    default: return nil
+    }
+}
+
+func toolLogo(_ agentOrProvider: String) -> NSImage? {
+    let name: String?
+    switch agentOrProvider.lowercased() {
+    case "cc", "anthropic": name = "claude"
+    case "cx", "openai": name = "openai"
+    case "gm", "google", "gemini", "antigravity": name = "antigravity"
+    default: name = nil
+    }
     guard let n = name, let url = Bundle.main.url(forResource: n, withExtension: "png") else { return nil }
     return NSImage(contentsOf: url)
 }
@@ -210,22 +225,18 @@ func toolLogo(_ agent: String) -> NSImage? {
 struct ToolGlyph: View {
     let agent: String; var size: CGFloat = 16
     var body: some View {
-        let c = agentColor(agent)
+        let c = providerAgent(agent).map(agentColor) ?? providerColor(agent)
         if let img = toolLogo(agent) {
             Image(nsImage: img).resizable().interpolation(.high).scaledToFit()
                 .frame(width: size * 1.15, height: size)
         } else {
-            Group {
-                if agent == "cc" {
-                    Text("A\\").font(.system(size: size * 0.78, weight: .heavy, design: .rounded))
-                } else if agent == "cx" {
-                    Image(systemName: "hurricane").font(.system(size: size * 0.88, weight: .semibold))
-                } else if agent == "gm" {
-                    Image(systemName: "sparkle").font(.system(size: size * 0.9, weight: .bold))
-                } else {
-                    Image(systemName: "circle.grid.2x2").font(.system(size: size * 0.75))
-                }
-            }.foregroundStyle(c).frame(width: size * 1.15, height: size)
+            // Fallback for providers without a logo asset (e.g. Strata)
+            Text(String(providerName(agent).prefix(1)))
+                .font(.system(size: max(9, size * 0.62), weight: .bold))
+                .foregroundStyle(c)
+                .frame(width: size, height: size)
+                .background(Circle().fill(c.opacity(0.18)))
+                .frame(width: size * 1.15, height: size)
         }
     }
 }
@@ -880,9 +891,7 @@ struct TicketsListView: View {
                     .frame(width: max(g.size.width * 0.08, g.size.width * ratio))
             }
             HStack(spacing: 8) {
-                Circle()
-                    .fill(agentColor(r.agent))
-                    .frame(width: 5, height: 5)
+                ToolGlyph(agent: r.agent, size: 13)
                 Text(r.text)
                     .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(Palette.textPrimary.opacity(0.92))
@@ -1257,17 +1266,26 @@ struct DynamicIslandView: View {
 
                 Spacer()
 
-                // Provider C(3, n) quick dots
-                HStack(spacing: 6) {
+                // Provider C(3, n) quick toggles
+                HStack(spacing: 4) {
                     ForEach((model.snap?.agents ?? []).filter(hasQuota), id: \.agent) { a in
                         let on = machine.activeAgents.contains(a.agent)
                         Button {
                             withAnimation(IslandStateMachine.popOutSpring) { machine.toggleAgent(a.agent) }
                         } label: {
-                            Circle()
-                                .fill(agentColor(a.agent).opacity(on ? 1.0 : 0.22))
-                                .frame(width: 7, height: 7)
-                                .overlay(Circle().stroke(Color.white.opacity(on ? 0.35 : 0.1), lineWidth: 0.6))
+                            ToolGlyph(agent: a.agent, size: 12)
+                                .opacity(on ? 1.0 : 0.28)
+                                .saturation(on ? 1.0 : 0.15)
+                                .frame(width: 22, height: 20)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(on ? agentColor(a.agent).opacity(0.14) : Color.white.opacity(0.03))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(on ? agentColor(a.agent).opacity(0.38) : Color.white.opacity(0.08), lineWidth: 0.75)
+                                )
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help("Toggle \(toolTitle(a.agent))")
@@ -1719,16 +1737,6 @@ struct QuotaCard: View {
     }
 }
 
-struct Glyph: View {
-    let provider: String
-    var body: some View {
-        let c = providerColor(provider)
-        Text(String(providerName(provider).prefix(1))).font(.system(size: 10, weight: .bold))
-            .foregroundStyle(c).frame(width: 18, height: 18)
-            .background(Circle().fill(c.opacity(0.18)))
-    }
-}
-
 struct Section<Content: View, Trailing: View>: View {
     let title: String
     @ViewBuilder var trailing: Trailing
@@ -1826,7 +1834,7 @@ struct TopWindowView: View {
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, r in
                     let prov = r.provider ?? (r.agent == "cc" ? "anthropic" : "openai")
                     HStack(spacing: 10) {
-                        Glyph(provider: prov)
+                        ToolGlyph(agent: prov, size: 16)
                         Text(r.model).font(.system(size: 13)).frame(width: 230, alignment: .leading)
                         Text(prov == "anthropic" ? "[Claude-Code] Anthropic" : prov == "openai"
                              ? "[Codex] OpenAI" : prov == "google" ? "[Antigravity] Google" : providerName(prov))
@@ -2061,6 +2069,14 @@ func runSelfTest(suite: String, fixture: String?) -> Int32 {
             "after_cancelled_grace": afterCancelled,
             "pinned_after_exit": pinnedAfterExit,
         ]
+        return printJSON(out)
+
+    case "logos":
+        let keys = ["cc", "anthropic", "cx", "openai", "gm", "google", "strata"]
+        var out: [String: Bool] = [:]
+        for k in keys {
+            out[k] = toolLogo(k) != nil
+        }
         return printJSON(out)
 
     default:
