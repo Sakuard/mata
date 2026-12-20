@@ -1,18 +1,19 @@
-// WatchdogBar: macOS menu bar item + "watchdog top" window for watchdog.py. Apple frameworks only.
-// Every 30 s it runs `python3 watchdog.py snapshot --json` and renders the JSON.
-// It never opens SQLite itself.
+// WatchdogBar: macOS Dynamic Island Liquid Glass HUD + menu bar + "watchdog top" window for watchdog.py.
+// Apple frameworks only. Every 30 s it runs `python3 watchdog.py snapshot --json` and renders the JSON.
 //   WatchdogBar --window                         also open the window at launch
 //   WatchdogBar --render-preview <dir> [--fixture <json>]
-//                                                render dropdown.png + window.png (2x) and exit
+//                                                render preview PNGs (2x) and exit
+//   WatchdogBar --self-test <suite> [--fixture <json>]
+//                                                run headless layout/state-machine checks and print JSON
 import SwiftUI
 import AppKit
 
 // MARK: - Snapshot JSON (additive fields are optional)
 
 struct QWindow: Decodable, Sendable {
-    let window_minutes: Int?   // null: gm bucket of unclear length, shown by its key
+    let window_minutes: Int?
     let label: String
-    let bucket: String?   // gm agy key; 3p-* never drives the menu bar
+    let bucket: String?
     let used_percent: Double?
     let resets_at: String
     let resets_at_epoch: Double?
@@ -74,45 +75,62 @@ func loadSnapshot() throws -> Snapshot {
     return try JSONDecoder().decode(Snapshot.self, from: data)
 }
 
-// MARK: - Shared conventions
+// MARK: - Design Tokens & Liquid Glass Palette
 
 extension Color {
-    init(hex: UInt32) {
-        self.init(red: Double((hex >> 16) & 0xFF) / 255, green: Double((hex >> 8) & 0xFF) / 255,
-                  blue: Double(hex & 0xFF) / 255)
+    init(hex: UInt32, alpha: Double = 1.0) {
+        self.init(.sRGB,
+                  red: Double((hex >> 16) & 0xFF) / 255,
+                  green: Double((hex >> 8) & 0xFF) / 255,
+                  blue: Double(hex & 0xFF) / 255,
+                  opacity: alpha)
     }
 }
+
 enum Palette {
-    static let claude = Color(hex: 0xD97757)
-    static let codex = Color(hex: 0x3FB8AF)
-    static let google = Color(hex: 0x4285F4)
+    // Spec Section 2 tokens (Dark Tinted Liquid Glass Polarity)
+    static let coral = Color(hex: 0xE57A55)
+    static let amber = Color(hex: 0xEAB154)
+    static let teal = Color(hex: 0x34C3A4)
+    static let blue = Color(hex: 0x5B8CFF)
+    static let emerald = Color(hex: 0x34D399)
+    static let violet = Color(hex: 0x9B87FF)
+    static let peach = Color(hex: 0xFFBFA0)
+    static let textPrimary = Color(hex: 0xF4F5F8)
+    static let textSecondary = Color(hex: 0xF4F5F8, alpha: 0.68)
+    static let textMuted = Color(hex: 0xF4F5F8, alpha: 0.50)
+
+    // Semantic aliases
+    static let claude = coral
+    static let codex = teal
+    static let google = blue
     static let strata = Color(hex: 0x9B7BEA)
-    static let green = Color(hex: 0x4CC38A)
-    static let yellow = Color(hex: 0xE5B94E)
+    static let green = emerald
+    static let yellow = amber
     static let red = Color(hex: 0xE5534B)
     static let grey = Color(hex: 0x8B949E)
-    static let bg = Color(hex: 0x16191E)
-    static let panel = Color(hex: 0x1C2026)
+    static let bg = Color(hex: 0x0B0D14)
+    static let panel = Color(hex: 0x141722)
+    static let notchBlack = Color(hex: 0x020203)
     static let line = Color.white.opacity(0.10)
 }
 
 func agentColor(_ a: String) -> Color {
-    a == "cc" ? Palette.claude : (a == "cx" ? Palette.codex : (a == "gm" ? Palette.google : Palette.grey))
+    a == "cc" ? Palette.coral : (a == "cx" ? Palette.teal : (a == "gm" ? Palette.blue : Palette.grey))
 }
-/// Agents without quota windows (gm before its agy statusline-tap logs): no card, row or menu %.
 func hasQuota(_ a: Agent) -> Bool { !visibleWindows(a).isEmpty }
 func agentName(_ a: Agent) -> String {
     a.display?.tag ?? (a.agent == "cc" ? "[Claude-Code] Anthropic" : a.agent == "cx" ? "[Codex] OpenAI" : a.agent == "gm" ? "[Antigravity] Google" : a.agent)
 }
-/// agy `3p-*` buckets stay in the DB but are hidden everywhere in the app.
 func visibleWindows(_ a: Agent) -> [QWindow] { a.windows.filter { !($0.bucket ?? "").hasPrefix("3p-") } }
 func agentShort(_ a: String) -> String { a == "cc" ? "Claude-Code" : a == "cx" ? "Codex" : a == "gm" ? "Antigravity" : a }
+func toolTitle(_ a: String) -> String { a == "cc" ? "Claude Code" : agentShort(a) }
 func providerColor(_ p: String) -> Color {
     switch p.lowercased() {
-    case "anthropic": return Palette.claude
-    case "openai": return Palette.codex
+    case "anthropic": return Palette.coral
+    case "openai": return Palette.teal
     case "strata": return Palette.strata
-    case "google": return Palette.google
+    case "google": return Palette.blue
     default: return Palette.grey
     }
 }
@@ -124,20 +142,18 @@ func providerName(_ p: String) -> String {
     default: return p.prefix(1).uppercased() + p.dropFirst()
     }
 }
-/// Bar colour: agent colour, yellow above 50 %, red above 80 %.
 func barColor(_ agent: String, _ pct: Double) -> Color {
-    pct > 80 ? Palette.red : (pct > 50 ? Palette.yellow : agentColor(agent))
+    pct > 80 ? Palette.red : (pct > 50 ? Palette.amber : agentColor(agent))
 }
 func effortColor(_ e: String) -> Color {
     switch e.lowercased() {
-    case "low": return Palette.green
-    case "medium": return Palette.yellow
+    case "low": return Palette.emerald
+    case "medium": return Palette.amber
     case "high": return Palette.red
     default: return Palette.grey
     }
 }
 func usd(_ v: Double?) -> String { v.map { String(format: "$%.2f", $0) } ?? "unknown" }
-/// WEEK % cell: 3.0%, <0.1%, or — when unknown (mirrors pct_text).
 func weekPct(_ p: Double?) -> String {
     guard let p else { return "—" }
     return p > 0 && p < 0.1 ? "<0.1%" : String(format: "%.1f%%", p)
@@ -146,22 +162,20 @@ func tokens(_ n: Int) -> String {
     let f = NumberFormatter(); f.numberStyle = .decimal; f.locale = Locale(identifier: "en_US")
     return f.string(from: NSNumber(value: n)) ?? "\(n)"
 }
-/// top / window: 3h 45m, 150h 05m.
 func hoursText(_ m: Int?) -> String {
     guard let m else { return "-" }
     return "\(m / 60)h \(String(format: "%02d", m % 60))m"
 }
-/// dropdown: 3h45m (21:40) or 6d6h (12-20 00:00).
-func dropdownResets(_ w: QWindow) -> String {
-    guard let m = w.resets_in_minutes else { return "-" }
-    let f = DateFormatter()
-    f.timeZone = TimeZone(identifier: "Asia/Taipei")
-    var at = ""
-    if let e = w.resets_at_epoch {
-        f.dateFormat = m >= 1440 ? "MM-dd HH:mm" : "HH:mm"
-        at = " (" + f.string(from: Date(timeIntervalSince1970: e)) + ")"
-    }
-    return (m >= 1440 ? "\(m / 1440)d\((m % 1440) / 60)h" : "\(m / 60)h\(String(format: "%02d", m % 60))m") + at
+func countdown(_ m: Int?) -> String {
+    guard let m else { return "—" }
+    if m >= 1440 { return "\(m / 1440)d \((m % 1440) / 60)h" }
+    return m >= 60 ? "\(m / 60)h \(String(format: "%02d", m % 60))m" : "\(m)m"
+}
+func shortStamp(_ stamp: String?) -> String {
+    guard let s = stamp, !s.isEmpty else { return "—" }
+    let parts = s.split(separator: " ")
+    if parts.count >= 2 { return String(parts[1]) }
+    return s
 }
 
 /// Menu bar title rule (mirrored by watchdog.title_rule in Python).
@@ -179,13 +193,388 @@ struct TitleRule {
             }
         }
         let hi = fives.max() ?? 0
-        dot = hi <= 50 ? Palette.green : (hi <= 80 ? Palette.yellow : Palette.red)
+        dot = hi <= 50 ? Palette.emerald : (hi <= 80 ? Palette.amber : Palette.red)
         self.parts = parts
     }
 }
 
 let iconName: String = NSImage(systemSymbolName: "dog.fill", accessibilityDescription: nil) != nil
     ? "dog.fill" : "pawprint.fill"
+
+func providerAgent(_ key: String) -> String? {
+    switch key.lowercased() {
+    case "cc", "anthropic": return "cc"
+    case "cx", "openai": return "cx"
+    case "gm", "google", "gemini", "antigravity": return "gm"
+    default: return nil
+    }
+}
+
+func toolLogo(_ agentOrProvider: String) -> NSImage? {
+    let name: String?
+    switch agentOrProvider.lowercased() {
+    case "cc", "anthropic": name = "claude"
+    case "cx", "openai": name = "openai"
+    case "gm", "google", "gemini", "antigravity": name = "antigravity"
+    default: name = nil
+    }
+    guard let n = name, let url = Bundle.main.url(forResource: n, withExtension: "png") else { return nil }
+    return NSImage(contentsOf: url)
+}
+
+struct ToolGlyph: View {
+    let agent: String; var size: CGFloat = 16
+    var body: some View {
+        let c = providerAgent(agent).map(agentColor) ?? providerColor(agent)
+        if let img = toolLogo(agent) {
+            Image(nsImage: img).resizable().interpolation(.high).scaledToFit()
+                .frame(width: size * 1.15, height: size)
+        } else {
+            // Fallback for providers without a logo asset (e.g. Strata)
+            Text(String(providerName(agent).prefix(1)))
+                .font(.system(size: max(9, size * 0.62), weight: .bold))
+                .foregroundStyle(c)
+                .frame(width: size, height: size)
+                .background(Circle().fill(c.opacity(0.18)))
+                .frame(width: size * 1.15, height: size)
+        }
+    }
+}
+
+// MARK: - C(3, n) Geometry, Gauge Metrics & Tickets Data
+
+enum IslandState: String {
+    case dormant
+    case peek
+    case expanded
+}
+
+enum IslandHoverMode: String {
+    case hoverAuto
+    case hoverPeek
+}
+
+enum IslandLayoutMode: String {
+    case radial
+    case split
+}
+
+enum IslandTab: String {
+    case quotas
+    case tickets
+}
+
+enum IslandGeometry {
+    static let notchSize = CGSize(width: 154, height: 31)
+    static let peekSize = CGSize(width: 344, height: 36)
+    static let outerFramePadding = EdgeInsets(top: 0, leading: 5, bottom: 5, trailing: 5)
+    static let outerBottomRadius: CGFloat = 28
+
+    static func innerBottomRadius(for state: IslandState) -> CGFloat {
+        switch state {
+        case .dormant: return 14
+        case .peek: return 18
+        case .expanded: return 23
+        }
+    }
+
+    static func size(state: IslandState, mode: IslandLayoutMode, tab: IslandTab, activeCount: Int) -> CGSize {
+        switch state {
+        case .dormant:
+            return notchSize
+        case .peek:
+            return peekSize
+        case .expanded:
+            switch mode {
+            case .radial:
+                if tab == .tickets { return CGSize(width: 540, height: 318) }
+                switch activeCount {
+                case 3...: return CGSize(width: 640, height: 312)
+                case 2: return CGSize(width: 506, height: 312)
+                case 1: return CGSize(width: 444, height: 256)
+                default: return CGSize(width: 420, height: 210)
+                }
+            case .split:
+                switch activeCount {
+                case 3...: return CGSize(width: 676, height: 298)
+                case 2: return CGSize(width: 628, height: 268)
+                default: return CGSize(width: 588, height: 248)
+                }
+            }
+        }
+    }
+}
+
+struct GaugeMetrics {
+    let agent: String
+    let title: String
+    let inner5h: Double
+    let outer7d: Double
+    let innerReset: Int?
+    let outerReset: Int?
+    let innerEstUsd: Double?
+    let outerEstUsd: Double?
+    let innerColor: Color
+    let outerColor: Color
+    let innerHex: String
+    let outerHex: String
+
+    init(_ a: Agent) {
+        agent = a.agent
+        title = toolTitle(a.agent)
+        let ws = visibleWindows(a)
+        let w5 = ws.first(where: { $0.window_minutes == 300 })
+        let w7 = ws.first(where: { $0.window_minutes == 10080 })
+        inner5h = w5?.used_percent ?? 0
+        outer7d = w7?.used_percent ?? 0
+        innerReset = w5?.resets_in_minutes
+        outerReset = w7?.resets_in_minutes
+        innerEstUsd = w5?.est_full_usd
+        outerEstUsd = w7?.est_full_usd
+        switch a.agent {
+        case "cc":
+            innerColor = Palette.coral; outerColor = Palette.amber
+            innerHex = "E57A55"; outerHex = "EAB154"
+        case "cx":
+            innerColor = Palette.teal; outerColor = Palette.teal
+            innerHex = "34C3A4"; outerHex = "34C3A4"
+        case "gm":
+            innerColor = Palette.blue; outerColor = Palette.blue
+            innerHex = "5B8CFF"; outerHex = "5B8CFF"
+        default:
+            innerColor = Palette.grey; outerColor = Palette.grey
+            innerHex = "8B949E"; outerHex = "8B949E"
+        }
+    }
+}
+
+struct SpendRow: Identifiable {
+    let id: String
+    let usd: Double
+    let ticket: Bool
+    let agent: String
+    let text: String
+}
+
+struct FilteredSpend {
+    let rows: [SpendRow]
+    let maxUsd: Double
+    let totalUsd: Double
+    let parts: [(Color, Double)]
+
+    func fillRatio(for row: SpendRow) -> Double {
+        guard maxUsd > 0 else { return 0.08 }
+        return max(0.08, min(1.0, row.usd / maxUsd))
+    }
+}
+
+func primaryAgentByTicket(_ s: Snapshot) -> [String: String] {
+    var sums: [String: [String: Double]] = [:]
+    for t in s.tickets ?? [] {
+        sums[t.ticket, default: [:]][t.agent, default: 0] += (t.usd ?? 0)
+    }
+    var map: [String: String] = [:]
+    for (ticket, byAgent) in sums {
+        if let best = byAgent.max(by: { $0.value < $1.value }) {
+            map[ticket] = best.key
+        }
+    }
+    return map
+}
+
+func filteredSpend(_ s: Snapshot, activeAgents: Set<String>) -> FilteredSpend {
+    let allQuotaAgents = Set(s.agents.filter(hasQuota).map(\.agent))
+    let isAllActive = !allQuotaAgents.isEmpty && activeAgents.isSuperset(of: allQuotaAgents)
+    let agentMap = primaryAgentByTicket(s)
+
+    var rows: [SpendRow] = []
+    for t in s.ticket_totals_7d ?? [] {
+        let ag = agentMap[t.ticket] ?? "other"
+        if isAllActive || activeAgents.contains(ag) {
+            rows.append(SpendRow(id: "t-\(t.ticket)", usd: t.usd, ticket: true, agent: ag, text: t.ticket))
+        }
+    }
+    for u in s.sessions_7d_unassigned ?? [] {
+        if isAllActive || activeAgents.contains(u.agent) {
+            rows.append(SpendRow(id: "s-\(u.agent)-\(u.session_id)", usd: u.usd, ticket: false, agent: u.agent, text: u.title))
+        }
+    }
+    rows.sort { $0.usd > $1.usd }
+
+    let by = s.usd_by_agent_7d ?? [:]
+    let ccUsd = activeAgents.contains("cc") ? (by["cc"] ?? 0) : 0
+    let cxUsd = activeAgents.contains("cx") ? (by["cx"] ?? 0) : 0
+    let gmUsd = activeAgents.contains("gm") ? (by["gm"] ?? 0) : 0
+    let otherUsd = isAllActive ? (by["other"] ?? 0) : 0
+    let parts: [(Color, Double)] = [
+        (Palette.coral, ccUsd),
+        (Palette.teal, cxUsd),
+        (Palette.blue, gmUsd),
+        (Palette.grey, otherUsd),
+    ]
+    let total = isAllActive ? s.usd_7d : (ccUsd + cxUsd + gmUsd)
+    return FilteredSpend(rows: rows, maxUsd: rows.first?.usd ?? 0, totalUsd: total, parts: parts)
+}
+
+func maxLoadPercent(_ s: Snapshot?, activeAgents: Set<String>) -> Double {
+    guard let s else { return 0 }
+    var hi = 0.0
+    for a in s.agents where hasQuota(a) && activeAgents.contains(a.agent) {
+        for w in visibleWindows(a) {
+            hi = max(hi, w.used_percent ?? 0)
+        }
+    }
+    return hi
+}
+
+// MARK: - Motion State Machine
+
+@MainActor
+final class IslandStateMachine: ObservableObject {
+    static let graceDurationMs: Int = 240
+    static let proximityThreshold: CGFloat = 155
+
+    @Published var state: IslandState = .dormant
+    @Published var hoverMode: IslandHoverMode = .hoverAuto
+    @Published var layoutMode: IslandLayoutMode = .radial
+    @Published var tab: IslandTab = .quotas
+    @Published var pinned: Bool = false
+    @Published var proximityGlow: Double = 0
+    @Published var pointerNorm: CGPoint = CGPoint(x: 0.5, y: 0.25)
+    @Published var blueprintSweep: CGFloat = 0
+    @Published var showBlueprint: Bool = false
+    @Published var contentRevealed: Bool = false
+    @Published var arcFillProgress: CGFloat = 0
+    @Published var activeAgents: Set<String> = ["cc", "cx", "gm"]
+
+    private var retractWork: DispatchWorkItem?
+    private var sweepWork: DispatchWorkItem?
+
+    static let popOutSpring = Animation.spring(response: 0.52, dampingFraction: 0.78)
+    static let retractSpring = Animation.spring(response: 0.38, dampingFraction: 0.94)
+    static let contentEase = Animation.easeOut(duration: 0.34)
+
+    init(initialState: IslandState = .dormant) {
+        self.state = initialState
+        if initialState == .expanded {
+            self.contentRevealed = true
+            self.arcFillProgress = 1
+            self.proximityGlow = 0.92
+        }
+    }
+
+    func updateProximity(distance: CGFloat) {
+        guard state == .dormant else { return }
+        let target: Double = distance < Self.proximityThreshold ? 0.38 : 0
+        if abs(proximityGlow - target) > 0.01 {
+            withAnimation(.easeOut(duration: 0.24)) { proximityGlow = target }
+        }
+    }
+
+    func mouseEntered() {
+        cancelRetract()
+        switch hoverMode {
+        case .hoverAuto:
+            expand()
+        case .hoverPeek:
+            if state == .dormant {
+                withAnimation(Self.popOutSpring) {
+                    state = .peek
+                    proximityGlow = 0.55
+                }
+            }
+        }
+    }
+
+    func clickIsland() {
+        cancelRetract()
+        if state == .peek || state == .dormant {
+            expand()
+        }
+    }
+
+    func expand() {
+        cancelRetract()
+        let wasExpanded = state == .expanded
+        withAnimation(Self.popOutSpring) {
+            state = .expanded
+            proximityGlow = 0.92
+        }
+        if !wasExpanded {
+            triggerBlueprintSweep()
+            withAnimation(Self.contentEase.delay(0.078)) {
+                contentRevealed = true
+            }
+            withAnimation(.easeOut(duration: 0.64).delay(0.12)) {
+                arcFillProgress = 1.0
+            }
+        }
+    }
+
+    func triggerBlueprintSweep() {
+        sweepWork?.cancel()
+        blueprintSweep = 0
+        showBlueprint = true
+        withAnimation(.easeInOut(duration: 0.515)) {
+            blueprintSweep = 1.0
+        }
+        let work = DispatchWorkItem { [weak self] in
+            self?.showBlueprint = false
+        }
+        sweepWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.54, execute: work)
+    }
+
+    func mouseExited() {
+        guard !pinned else { return }
+        scheduleRetract(delayMs: Self.graceDurationMs)
+    }
+
+    func scheduleRetract(delayMs: Int) {
+        cancelRetract()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in self?.retractNow() }
+        }
+        retractWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: work)
+    }
+
+    func cancelRetract() {
+        retractWork?.cancel()
+        retractWork = nil
+    }
+
+    func retractNow() {
+        guard !pinned else { return }
+        cancelRetract()
+        withAnimation(.easeOut(duration: 0.23)) {
+            contentRevealed = false
+            arcFillProgress = 0
+        }
+        withAnimation(Self.retractSpring) {
+            state = .dormant
+            proximityGlow = 0
+        }
+    }
+
+    func togglePin() {
+        pinned.toggle()
+        if pinned { cancelRetract() }
+    }
+
+    func toggleAgent(_ id: String) {
+        if activeAgents.contains(id) {
+            activeAgents.remove(id)
+        } else {
+            activeAgents.insert(id)
+        }
+    }
+
+    func restoreAllAgents(_ snap: Snapshot?) {
+        let all = Set((snap?.agents ?? []).filter(hasQuota).map(\.agent))
+        activeAgents = all.isEmpty ? ["cc", "cx", "gm"] : all
+    }
+}
 
 // MARK: - Model
 
@@ -246,69 +635,191 @@ struct TitleView: View {
     }
 }
 
-// MARK: - Dropdown (menu bar panel)
+// MARK: - Liquid Glass Shapes & Material Surfaces
 
-/// Reset countdown for the dropdown: 3m, 3h 52m, 5d 14h.
-func countdown(_ m: Int?) -> String {
-    guard let m else { return "—" }
-    if m >= 1440 { return "\(m / 1440)d \((m % 1440) / 60)h" }
-    return m >= 60 ? "\(m / 60)h \(String(format: "%02d", m % 60))m" : "\(m)m"
+struct BottomRoundedShape: Shape {
+    var bottomRadius: CGFloat
+    var animatableData: CGFloat {
+        get { bottomRadius }
+        set { bottomRadius = newValue }
+    }
+    func path(in rect: CGRect) -> Path {
+        let r = min(bottomRadius, min(rect.width / 2, rect.height))
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - r))
+        p.addArc(center: CGPoint(x: rect.maxX - r, y: rect.maxY - r),
+                 radius: r, startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
+        p.addLine(to: CGPoint(x: rect.minX + r, y: rect.maxY))
+        p.addArc(center: CGPoint(x: rect.minX + r, y: rect.maxY - r),
+                 radius: r, startAngle: .degrees(90), endAngle: .degrees(180), clockwise: false)
+        p.closeSubpath()
+        return p
+    }
 }
-func windowLabel(_ w: QWindow) -> String {
-    w.window_minutes == 300 ? "5h" : (w.window_minutes == 10080 ? "7d" : w.label)
-}
-func toolTitle(_ a: String) -> String { a == "cc" ? "Claude Code" : agentShort(a) }
-func agentProvider(_ a: String) -> String { a == "cc" ? "Anthropic" : a == "cx" ? "OpenAI" : a == "gm" ? "Google" : "Other" }
 
-/// Tool glyph: owner's logo PNG from the app bundle (assets/), falling back to the drawn glyph if missing.
-func toolLogo(_ agent: String) -> NSImage? {
-    let name = agent == "cc" ? "claude" : agent == "cx" ? "openai" : agent == "gm" ? "antigravity" : nil
-    guard let n = name, let url = Bundle.main.url(forResource: n, withExtension: "png") else { return nil }
-    return NSImage(contentsOf: url)
+struct IridescentRimGradient {
+    static let gradient = LinearGradient(
+        stops: [
+            .init(color: Color.white.opacity(0.42), location: 0.0),
+            .init(color: Color(red: 130/255, green: 195/255, blue: 255/255, opacity: 0.48), location: 0.28),
+            .init(color: Color(red: 186/255, green: 145/255, blue: 255/255, opacity: 0.45), location: 0.55),
+            .init(color: Color(red: 255/255, green: 192/255, blue: 155/255, opacity: 0.50), location: 0.80),
+            .init(color: Color.white.opacity(0.32), location: 1.0),
+        ],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
 }
 
-struct ToolGlyph: View {
-    let agent: String; var size: CGFloat = 20
-    var body: some View {
-        let c = agentColor(agent)
-        if let img = toolLogo(agent) {
-            Image(nsImage: img).resizable().interpolation(.high).scaledToFit()
-                .frame(width: size * 1.2, height: size)
+struct LiquidGlassShellModifier: ViewModifier {
+    let bottomRadius: CGFloat
+    let isDormant: Bool
+    let namespace: Namespace.ID
+
+    func body(content: Content) -> some View {
+        let darkFill = LinearGradient(
+            colors: [
+                Color(red: 20/255, green: 23/255, blue: 34/255, opacity: isDormant ? 0.98 : 0.78),
+                Color(red: 11/255, green: 13/255, blue: 20/255, opacity: isDormant ? 1.0 : 0.88),
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        let shape = BottomRoundedShape(bottomRadius: bottomRadius)
+
+        if #available(macOS 26.0, *), !previewMode {
+            let uneven = UnevenRoundedRectangle(
+                topLeadingRadius: 0,
+                bottomLeadingRadius: bottomRadius,
+                bottomTrailingRadius: bottomRadius,
+                topTrailingRadius: 0
+            )
+            content
+                .background(isDormant ? AnyShapeStyle(Palette.notchBlack) : AnyShapeStyle(darkFill), in: uneven)
+                .glassEffect(.regular.tint(.black.opacity(0.32)).interactive(), in: uneven)
+                .glassEffectID("mata.island", in: namespace)
+                .overlay(uneven.stroke(IridescentRimGradient.gradient, lineWidth: isDormant ? 0.6 : 1.2))
+                .overlay(
+                    uneven.stroke(Color.white.opacity(isDormant ? 0.08 : 0.24), lineWidth: 0.8)
+                        .mask(VStack { Rectangle().frame(height: 2); Spacer() })
+                )
         } else {
-        Group {
-            if agent == "cc" {
-                Text("A\\").font(.system(size: size * 0.8, weight: .heavy, design: .rounded))
-            } else if agent == "cx" {
-                Image(systemName: "hurricane").font(.system(size: size * 0.9, weight: .semibold))
-            } else if agent == "gm" {
-                Image(systemName: "sparkle").font(.system(size: size * 0.95, weight: .bold))
-            } else { Image(systemName: "circle.grid.2x2").font(.system(size: size * 0.8)) }
-        }.foregroundStyle(c).frame(width: size * 1.2, height: size)
+            content
+                .background(isDormant ? AnyShapeStyle(Palette.notchBlack) : AnyShapeStyle(darkFill), in: shape)
+                .overlay(shape.stroke(IridescentRimGradient.gradient, lineWidth: isDormant ? 0.6 : 1.2))
+                .overlay(
+                    shape.stroke(Color.white.opacity(isDormant ? 0.08 : 0.24), lineWidth: 0.8)
+                        .mask(VStack { Rectangle().frame(height: 2); Spacer() })
+                )
         }
     }
 }
 
-struct TagPill: View {
-    let text: String; let color: Color; var size: CGFloat = 12
+struct RecessedGlassPane<Content: View>: View {
+    @State private var hovered = false
+    @ViewBuilder var content: Content
+
     var body: some View {
-        Text(text).font(.system(size: size)).foregroundStyle(color).lineLimit(1)
-            .padding(.horizontal, 8).padding(.vertical, 2)
-            .background(Capsule().fill(color.opacity(0.14)))
-            .overlay(Capsule().stroke(color.opacity(0.5), lineWidth: 1))
+        content
+            .padding(.vertical, 12)
+            .padding(.horizontal, 13)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .fill(Color.white.opacity(hovered ? 0.072 : 0.045))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .stroke(Color.white.opacity(0.16), lineWidth: 0.8)
+                    .mask(VStack { Rectangle().frame(height: 3); Spacer() })
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
+            )
+            .onHover { hovered = $0 }
     }
 }
 
-struct SegmentBar: View {
-    let pct: Double; let agent: String; var segments = 24
+// MARK: - Concentric Dual-Ring Gauge, Spend Ribbon & Tickets List
+
+struct ConcentricQuotaGauge: View {
+    let metrics: GaugeMetrics
+    var size: CGFloat = 84
+    var fillProgress: CGFloat = 1.0
+
     var body: some View {
-        let on = pct <= 0 ? 0 : max(1, Int((pct / 100 * Double(segments)).rounded()))
-        HStack(spacing: 1.6) {
-            ForEach(0..<segments, id: \.self) { i in
-                RoundedRectangle(cornerRadius: 1)
-                    .fill(i < on ? barColor(agent, pct) : Color.white.opacity(0.14))
-                    .frame(width: 2.8, height: 15)
+        let outerStroke: CGFloat = size >= 92 ? 6.5 : 5.5
+        let innerStroke: CGFloat = size >= 92 ? 6.5 : 5.5
+        let innerSize: CGFloat = size - (outerStroke * 2) - 10
+        let outerTrim = max(0.008, min(1.0, (metrics.outer7d / 100.0) * Double(fillProgress)))
+        let innerTrim = max(0.008, min(1.0, (metrics.inner5h / 100.0) * Double(fillProgress)))
+
+        ZStack {
+            // Outer ring = 7d
+            Circle()
+                .stroke(metrics.outerColor.opacity(0.16), lineWidth: outerStroke)
+            Circle()
+                .trim(from: 0, to: outerTrim)
+                .stroke(metrics.outerColor, style: StrokeStyle(lineWidth: outerStroke, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+
+            // Inner ring = 5h
+            Circle()
+                .stroke(metrics.innerColor.opacity(0.16), lineWidth: innerStroke)
+                .frame(width: innerSize, height: innerSize)
+            Circle()
+                .trim(from: 0, to: innerTrim)
+                .stroke(metrics.innerColor, style: StrokeStyle(lineWidth: innerStroke, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+                .frame(width: innerSize, height: innerSize)
+
+            // Center hero numeral
+            VStack(spacing: 0) {
+                Text("\(Int(metrics.inner5h.rounded()))%")
+                    .font(.system(size: size >= 92 ? 19 : 16, weight: .bold).monospacedDigit())
+                    .foregroundStyle(Palette.textPrimary)
+                Text("5h")
+                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Palette.textMuted)
             }
         }
+        .frame(width: size, height: size)
+    }
+}
+
+struct MiniLoadRing: View {
+    let pct: Double
+    var body: some View {
+        let c = pct > 80 ? Palette.red : (pct > 50 ? Palette.amber : Palette.coral)
+        ZStack {
+            Circle().stroke(Color.white.opacity(0.18), lineWidth: 2)
+            Circle()
+                .trim(from: 0, to: max(0.04, min(1, pct / 100)))
+                .stroke(c, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+        }
+        .frame(width: 14, height: 14)
+    }
+}
+
+struct SmoothBar: View {
+    let pct: Double
+    let color: Color
+    var fillProgress: CGFloat = 1.0
+    var height: CGFloat = 5
+
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.08))
+                Capsule().fill(color)
+                    .frame(width: max(3, g.size.width * min(1, max(0, pct / 100)) * fillProgress))
+            }
+        }
+        .frame(height: height)
     }
 }
 
@@ -317,7 +828,7 @@ struct SpendBar: View {
     var body: some View {
         GeometryReader { g in
             let total = max(0.0001, parts.reduce(0) { $0 + $1.1 })
-            let gap: CGFloat = 1.5
+            let gap: CGFloat = 2
             let live = parts.filter { $1 > 0 }
             let avail = g.size.width - gap * CGFloat(max(0, live.count - 1))
             HStack(spacing: gap) {
@@ -325,163 +836,828 @@ struct SpendBar: View {
                     Capsule().fill(p.0).frame(width: max(3, avail * p.1 / total))
                 }
             }.frame(width: g.size.width, alignment: .leading)
-        }.frame(height: 9)
+        }.frame(height: 6)
     }
 }
 
-/// One row of the mixed list: a ticket or an unassigned session.
-struct SpendRow: Identifiable {
-    let id: String; let usd: Double; let ticket: Bool; let agent: String; let text: String
-}
+enum ScrollEdgeState { case top, middle, bottom, none }
 
-func spendRows(_ s: Snapshot) -> [SpendRow] {
-    var rows = (s.ticket_totals_7d ?? []).map { SpendRow(id: "t-\($0.ticket)", usd: $0.usd, ticket: true, agent: "", text: $0.ticket) }
-    rows += (s.sessions_7d_unassigned ?? []).map {
-        SpendRow(id: "s-\($0.agent)-\($0.session_id)", usd: $0.usd, ticket: false, agent: $0.agent, text: $0.title)
-    }
-    return rows.sorted { $0.usd > $1.usd }
-}
+struct TicketsListView: View {
+    let spend: FilteredSpend
+    let listH: CGFloat
+    var fillProgress: CGFloat = 1.0
+    @State private var edgeState: ScrollEdgeState = .top
 
-struct DropdownView: View {
-    @ObservedObject var model: Model
-    var openTop: () -> Void = {}
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Text("watchdog").font(.system(size: 18, weight: .bold))
-                let ok = model.error == nil, c = ok ? Palette.green : Palette.red
-                HStack(spacing: 5) {
-                    Circle().fill(c).frame(width: 6, height: 6)
-                    Text(ok ? "Active" : "Error").font(.system(size: 12))
-                }.foregroundStyle(c).padding(.horizontal, 8).padding(.vertical, 2)
-                    .background(Capsule().fill(c.opacity(0.15)))
-                    .overlay(Capsule().stroke(c.opacity(0.5), lineWidth: 1))
-                Spacer()
-                HStack(spacing: 14) {
-                    HeaderIcon(icon: "arrow.clockwise", help: "Refresh") { model.refresh() }
-                    HeaderIcon(icon: "terminal", help: "Open watchdog top") { openTop() }
-                    HeaderIcon(icon: "xmark", help: "Quit (⌘Q)") { NSApplication.shared.terminate(nil) }
-                        .keyboardShortcut("q")
-                }
-            }.padding(.bottom, 10)
-            Divider().overlay(Palette.line).padding(.bottom, 12)
-            if let s = model.snap { content(s) } else {
-                Text(model.error.map { "Error: \($0)" } ?? "Loading…").padding(.vertical, 14)
+        let rowsView = VStack(alignment: .leading, spacing: 3) {
+            ForEach(spend.rows) { row in
+                ticketRow(row)
             }
-            Divider().overlay(Palette.line).padding(.top, 12).padding(.bottom, 8)
-            HStack(spacing: 5) {
-                Image(systemName: "clock").font(.system(size: 11))
-                Text("Updated \(model.snap?.stamp ?? "—")").font(.system(size: 12))
-            }.foregroundStyle(.secondary).frame(maxWidth: .infinity)
-        }
-        .padding(16)
-        .frame(width: 480)
-        .background(Palette.panel)
-        .environment(\.colorScheme, .dark)
-        .foregroundStyle(.white)
-    }
+        }.frame(maxWidth: .infinity, alignment: .leading)
 
-    func card(_ a: Agent) -> some View {
-        let c = agentColor(a.agent)
-        return VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 8) {
-                ToolGlyph(agent: a.agent)
-                Text(toolTitle(a.agent)).font(.system(size: 15, weight: .semibold))
-                TagPill(text: agentProvider(a.agent), color: c)
-            }.padding(.bottom, 2)
-            ForEach(visibleWindows(a), id: \.label) { w in
-                let p = w.used_percent ?? 0
-                HStack(spacing: 8) {
-                    Text(windowLabel(w)).foregroundStyle(.secondary).frame(width: 24, alignment: .leading)
-                    SegmentBar(pct: p, agent: a.agent)
-                    Text("\(Int(p.rounded()))%").fontWeight(.bold).foregroundStyle(barColor(a.agent, p))
-                        .frame(width: 40, alignment: .trailing)
-                    HStack(spacing: 4) {
-                        Image(systemName: "clock").font(.system(size: 11))
-                        Text(countdown(w.resets_in_minutes)).lineLimit(1).fixedSize()
-                    }.foregroundStyle(.secondary)
-                    Spacer(minLength: 2)
-                    Text(w.est_full_usd.map { String(format: "≈ $%.0f", $0) } ?? "—")
-                        .lineLimit(1).fixedSize()
-                }.font(.system(size: 13).monospacedDigit())
-            }
-        }
-        .padding(.horizontal, 14).padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.04)))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.14), lineWidth: 1))
-    }
-
-    func listRow(_ r: SpendRow, top: Double) -> some View {
-        HStack(spacing: 8) {
-            Group {
-                if r.ticket { Image(systemName: "ticket").font(.system(size: 14)).foregroundStyle(.secondary) }
-                else { ToolGlyph(agent: r.agent, size: 14) }
-            }.frame(width: 20)
-            Group {
-                if r.ticket {
-                    Text(r.text).font(.system(size: 12.5, design: .monospaced)).lineLimit(1)
-                        .padding(.horizontal, 8).padding(.vertical, 3)
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.30)))
-                } else {
-                    Text(r.text).font(.system(size: 12.5)).lineLimit(1).truncationMode(.tail)
-                        .foregroundStyle(Color.white.opacity(0.85))
-                        .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.08)))
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.14)))
-                }
-            }.frame(width: 190, alignment: .leading)
-            GeometryReader { g in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.white.opacity(0.07))
-                    Capsule().fill(Color.white.opacity(0.42))
-                        .frame(width: max(3, g.size.width * (top > 0 ? r.usd / top : 0)))
-                }
-            }.frame(height: 6)
-            Text(String(format: "$%.2f", r.usd)).font(.system(size: 14, weight: .semibold).monospacedDigit())
-                .frame(width: 68, alignment: .trailing)
-        }.frame(height: 26)
-    }
-
-    @ViewBuilder func content(_ s: Snapshot) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(s.agents.filter(hasQuota), id: \.agent) { a in card(a) }
-            HStack(spacing: 8) {
-                Image(systemName: "chart.bar").font(.system(size: 15)).foregroundStyle(.secondary)
-                Text("7-Day Spend").font(.system(size: 16, weight: .semibold))
-                TagPill(text: "API eq.", color: Palette.grey)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Tickets (7d)")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Palette.textSecondary)
                 Spacer()
-                Text(String(format: "$%.2f", s.usd_7d)).font(.system(size: 18, weight: .bold).monospacedDigit())
-            }.padding(.top, 8)
-            let by = s.usd_by_agent_7d ?? [:]
-            SpendBar(parts: [(Palette.claude, by["cc"] ?? 0), (Palette.codex, by["cx"] ?? 0),
-                             (Palette.google, by["gm"] ?? 0), (Palette.grey, by["other"] ?? 0)])
-            HStack(spacing: 6) {
-                Image(systemName: "ticket").font(.system(size: 13))
-                Text("Tickets (7d)").font(.system(size: 13))
-            }.foregroundStyle(.secondary).padding(.top, 6)
-            let rows = spendRows(s), top = rows.first?.usd ?? 0
-            let rowsView = VStack(alignment: .leading, spacing: 4) {
-                ForEach(rows) { listRow($0, top: top) }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-            let listH = CGFloat(min(max(rows.count, 1), 5)) * 30 - 4
-            if previewMode {   // ImageRenderer draws no ScrollView content: show the clipped top 5 rows
-                rowsView.frame(height: listH, alignment: .top).clipped()
+                Text(String(format: "$%.2f", spend.totalUsd))
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(Palette.textPrimary)
+            }
+            if spend.rows.isEmpty {
+                Text("No tickets for selected providers")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Palette.textMuted)
+                    .frame(maxWidth: .infinity, minHeight: listH, alignment: .center)
+            } else if previewMode {
+                rowsView
+                    .frame(height: listH, alignment: .top)
+                    .clipped()
+                    .mask(edgeFadeMask(spend.rows.count > 5 ? .top : .none))
             } else {
                 ScrollView(.vertical, showsIndicators: true) { rowsView }.frame(height: listH)
+                    .mask(edgeFadeMask(spend.rows.count > 5 ? edgeState : .none))
+            }
+        }
+    }
+
+    func ticketRow(_ r: SpendRow) -> some View {
+        let ratio = spend.fillRatio(for: r) * Double(fillProgress)
+        return ZStack(alignment: .leading) {
+            GeometryReader { g in
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color.white.opacity(0.068))
+                    .frame(width: max(g.size.width * 0.08, g.size.width * ratio))
+            }
+            HStack(spacing: 8) {
+                ToolGlyph(agent: r.agent, size: 13)
+                Text(r.text)
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Palette.textPrimary.opacity(0.92))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 8)
+                Text(String(format: "$%.2f", r.usd))
+                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(Palette.textPrimary)
+            }
+            .padding(.vertical, 6)
+            .padding(.horizontal, 9)
+        }
+        .frame(height: 27)
+    }
+
+    func edgeFadeMask(_ state: ScrollEdgeState) -> LinearGradient {
+        switch state {
+        case .none:
+            return LinearGradient(colors: [.black, .black], startPoint: .top, endPoint: .bottom)
+        case .top:
+            return LinearGradient(stops: [
+                .init(color: .black, location: 0.0),
+                .init(color: .black, location: 0.88),
+                .init(color: .clear, location: 1.0),
+            ], startPoint: .top, endPoint: .bottom)
+        case .middle:
+            return LinearGradient(stops: [
+                .init(color: .clear, location: 0.0),
+                .init(color: .black, location: 0.06),
+                .init(color: .black, location: 0.90),
+                .init(color: .clear, location: 1.0),
+            ], startPoint: .top, endPoint: .bottom)
+        case .bottom:
+            return LinearGradient(stops: [
+                .init(color: .clear, location: 0.0),
+                .init(color: .black, location: 0.10),
+                .init(color: .black, location: 1.0),
+            ], startPoint: .top, endPoint: .bottom)
+        }
+    }
+}
+
+// MARK: - Wireframe Blueprint Sweep & Swipe-to-Sync Pill
+
+struct WireframeBlueprintOverlay: View {
+    let columns: Int
+    let sweep: CGFloat
+
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .top) {
+                // Hairline blueprint wireframe matching C(3, n) column count
+                HStack(spacing: 10) {
+                    ForEach(0..<max(1, columns), id: \.self) { _ in
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .stroke(Palette.violet.opacity(0.45), style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
+                            .overlay(
+                                Circle()
+                                    .stroke(Palette.blue.opacity(0.42), lineWidth: 0.8)
+                                    .frame(width: 68, height: 68)
+                            )
+                    }
+                }
+                .padding(.top, 46)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 54)
+                .mask(
+                    Rectangle()
+                        .frame(height: max(1, g.size.height * sweep))
+                        .frame(maxHeight: .infinity, alignment: .top)
+                )
+
+                // 2px luminous scanline
+                Rectangle()
+                    .fill(LinearGradient(
+                        colors: [Palette.blue, Palette.peach, Palette.violet],
+                        startPoint: .leading, endPoint: .trailing
+                    ))
+                    .frame(height: 2)
+                    .shadow(color: Palette.violet.opacity(0.85), radius: 6, y: 0)
+                    .offset(y: g.size.height * sweep)
+            }
+            .opacity(sweep >= 0.98 ? 0 : 0.85)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+struct SwipeToSyncPill: View {
+    let onSync: () -> Void
+    @State private var offsetX: CGFloat = 0
+    @State private var syncing: Bool = false
+
+    private let maxGlide: CGFloat = 106
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            Capsule()
+                .fill(
+                    syncing
+                    ? AnyShapeStyle(LinearGradient(colors: [Palette.blue.opacity(0.35), Palette.violet.opacity(0.42), Palette.peach.opacity(0.35)], startPoint: .leading, endPoint: .trailing))
+                    : AnyShapeStyle(Color.white.opacity(0.06))
+                )
+                .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+
+            Text(syncing ? "syncing…" : "swipe sync")
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(Palette.textMuted)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.leading, 14)
+
+            Circle()
+                .fill(LinearGradient(colors: [Palette.textPrimary, Palette.peach], startPoint: .topLeading, endPoint: .bottomTrailing))
+                .frame(width: 18, height: 18)
+                .overlay(
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Palette.bg)
+                )
+                .offset(x: 3 + offsetX)
+        }
+        .frame(width: 130, height: 24)
+        .contentShape(Capsule())
+        .onTapGesture { triggerSync() }
+        .gesture(
+            DragGesture(minimumDistance: 4)
+                .onChanged { v in
+                    offsetX = min(maxGlide, max(0, v.translation.width))
+                }
+                .onEnded { v in
+                    if v.translation.width > 48 {
+                        triggerSync()
+                    } else {
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { offsetX = 0 }
+                    }
+                }
+        )
+    }
+
+    private func triggerSync() {
+        guard !syncing else { return }
+        syncing = true
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.8)) {
+            offsetX = maxGlide
+        }
+        onSync()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+            withAnimation(.spring(response: 0.36, dampingFraction: 0.85)) {
+                offsetX = 0
+                syncing = false
             }
         }
     }
 }
 
-/// Icon-only header button (SF Symbol at header text size, tooltip via .help).
+// MARK: - Dynamic Island View (Persistent Hierarchy)
+
+struct DynamicIslandView: View {
+    @ObservedObject var model: Model
+    @ObservedObject var machine: IslandStateMachine
+    var openTop: () -> Void = {}
+    @Namespace private var islandNamespace
+    @State private var breathe = false
+
+    private var activeQuotaAgents: [Agent] {
+        (model.snap?.agents ?? []).filter { hasQuota($0) && machine.activeAgents.contains($0.agent) }
+    }
+
+    private var targetSize: CGSize {
+        IslandGeometry.size(
+            state: machine.state,
+            mode: machine.layoutMode,
+            tab: machine.tab,
+            activeCount: activeQuotaAgents.count
+        )
+    }
+
+    var body: some View {
+        let isExpanded = machine.state == .expanded
+        let isDormant = machine.state == .dormant
+        let isPeek = machine.state == .peek
+        let innerR = IslandGeometry.innerBottomRadius(for: machine.state)
+
+        ZStack(alignment: .top) {
+            // Atmospheric horizon glow behind notch
+            RadialGradient(
+                colors: [
+                    Color(hex: 0xFFC6A5, alpha: 0.85),
+                    Color(hex: 0x9482FF, alpha: 0.65),
+                    Color(hex: 0x4B76FF, alpha: 0.35),
+                    Color.clear,
+                ],
+                center: .top,
+                startRadius: 8,
+                endRadius: 190
+            )
+            .frame(width: targetSize.width * 0.92, height: isExpanded ? 110 : 54)
+            .blur(radius: 22)
+            .scaleEffect(isExpanded ? 1.48 : 0.7)
+            .opacity(machine.proximityGlow)
+            .allowsHitTesting(false)
+
+            // Rex Outer Double Glass Frame + Inner Morphing Island Shell
+            rexOuterContainer(isExpanded: isExpanded) {
+                ZStack(alignment: .top) {
+                    // Persistent Layer 1: Dormant Bare Notch + breathing iridescent sliver
+                    dormantLayer
+                        .opacity(isDormant ? 1 : 0)
+                        .allowsHitTesting(isDormant)
+
+                    // Persistent Layer 2: Peek / Ambient Pill
+                    peekLayer
+                        .opacity(isPeek ? 1 : 0)
+                        .allowsHitTesting(isPeek)
+
+                    // Persistent Layer 3: Expanded Content (never torn down on hover leave)
+                    expandedLayer
+                        .opacity(isExpanded && (machine.contentRevealed || previewMode) ? 1 : 0)
+                        .offset(y: (isExpanded && (machine.contentRevealed || previewMode)) ? 0 : -10)
+                        .scaleEffect((isExpanded && (machine.contentRevealed || previewMode)) ? 1.0 : 0.96, anchor: .top)
+                        .blur(radius: (isExpanded && (machine.contentRevealed || previewMode)) ? 0 : 10)
+                        .allowsHitTesting(isExpanded)
+
+                    // Cursor Specular Spotlight (260pt circle)
+                    if isExpanded && !previewMode {
+                        GeometryReader { g in
+                            let cx = machine.pointerNorm.x * g.size.width
+                            let cy = machine.pointerNorm.y * g.size.height
+                            RadialGradient(
+                                colors: [
+                                    Color(red: 1.0, green: 224/255, blue: 200/255, opacity: 0.13),
+                                    Color(red: 138/255, green: 168/255, blue: 1.0, opacity: 0.08),
+                                    Color.clear,
+                                ],
+                                center: UnitPoint(x: cx / max(1, g.size.width), y: cy / max(1, g.size.height)),
+                                startRadius: 4,
+                                endRadius: 130
+                            )
+                        }
+                        .allowsHitTesting(false)
+                    }
+
+                    // Wireframe Blueprint Sweep
+                    if machine.showBlueprint && isExpanded && !previewMode {
+                        WireframeBlueprintOverlay(columns: max(1, activeQuotaAgents.count), sweep: machine.blueprintSweep)
+                    }
+                }
+                .frame(width: targetSize.width, height: targetSize.height, alignment: .top)
+                .modifier(LiquidGlassShellModifier(bottomRadius: innerR, isDormant: isDormant, namespace: islandNamespace))
+                .clipShape(BottomRoundedShape(bottomRadius: innerR))
+            }
+        }
+        .foregroundStyle(Palette.textPrimary)
+        .environment(\.colorScheme, .dark)
+        .onAppear {
+            if !previewMode {
+                withAnimation(.easeInOut(duration: 2.8).repeatForever(autoreverses: true)) {
+                    breathe = true
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func rexOuterContainer<Content: View>(isExpanded: Bool, @ViewBuilder content: () -> Content) -> some View {
+        let outerShape = BottomRoundedShape(bottomRadius: IslandGeometry.outerBottomRadius)
+        let pad = isExpanded ? IslandGeometry.outerFramePadding : EdgeInsets()
+
+        let wrapped = content()
+            .padding(pad)
+            .background(
+                outerShape.fill(Color.white.opacity(isExpanded ? 0.055 : 0))
+            )
+            .overlay(
+                outerShape.stroke(Color.white.opacity(isExpanded ? 0.22 : 0), lineWidth: 1)
+                    .mask(VStack { Spacer(); Rectangle().frame(height: 30) })
+            )
+            .overlay(
+                outerShape.stroke(Color.white.opacity(isExpanded ? 0.14 : 0), lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(isExpanded ? 0.62 : 0.25), radius: isExpanded ? 45 : 8, x: 0, y: isExpanded ? 17 : 3)
+
+        if #available(macOS 26.0, *), !previewMode {
+            GlassEffectContainer(spacing: 10) {
+                wrapped
+            }
+        } else {
+            wrapped
+        }
+    }
+
+    // MARK: Dormant Layer (154 × 31 pt)
+    private var dormantLayer: some View {
+        VStack(spacing: 0) {
+            Spacer()
+            Capsule()
+                .fill(LinearGradient(
+                    colors: [Palette.blue.opacity(0.6), Palette.violet.opacity(0.9), Palette.peach.opacity(0.85)],
+                    startPoint: .leading, endPoint: .trailing
+                ))
+                .frame(width: 28, height: 2)
+                .opacity(breathe ? 0.92 : 0.35)
+                .shadow(color: Palette.violet.opacity(0.75), radius: 4, y: 0)
+                .padding(.bottom, 4)
+        }
+        .frame(width: IslandGeometry.notchSize.width, height: IslandGeometry.notchSize.height)
+        .contentShape(Rectangle())
+        .onTapGesture { machine.clickIsland() }
+    }
+
+    // MARK: Peek / Ambient Pill Layer (344 × 36 pt)
+    private var peekLayer: some View {
+        let maxPct = maxLoadPercent(model.snap, activeAgents: machine.activeAgents)
+        let spend = model.snap.map { filteredSpend($0, activeAgents: machine.activeAgents) }
+        return HStack(spacing: 8) {
+            Circle()
+                .fill(model.error == nil ? Palette.emerald : Palette.red)
+                .frame(width: 6.5, height: 6.5)
+                .shadow(color: Palette.emerald.opacity(0.8), radius: 4)
+            Text("mata")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(Palette.textPrimary)
+            MiniLoadRing(pct: maxPct)
+            Text("\(Int(maxPct.rounded()))%")
+                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                .foregroundStyle(Palette.textSecondary)
+            Spacer()
+            Text(String(format: "$%.2f", spend?.totalUsd ?? 0))
+                .font(.system(size: 12.5, weight: .bold).monospacedDigit())
+                .foregroundStyle(Palette.textPrimary)
+        }
+        .padding(.horizontal, 14)
+        .frame(width: IslandGeometry.peekSize.width, height: IslandGeometry.peekSize.height)
+        .contentShape(Rectangle())
+        .onTapGesture { machine.clickIsland() }
+    }
+
+    // MARK: Expanded Layer
+    private var expandedLayer: some View {
+        let agents = activeQuotaAgents
+        let spend = model.snap.map { filteredSpend($0, activeAgents: machine.activeAgents) }
+            ?? FilteredSpend(rows: [], maxUsd: 0, totalUsd: 0, parts: [])
+        let fillP: CGFloat = previewMode ? 1.0 : machine.arcFillProgress
+
+        return VStack(alignment: .leading, spacing: 10) {
+            // Header (no close button per Anti-Slop rules)
+            HStack(spacing: 10) {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(model.error == nil ? Palette.emerald : Palette.red)
+                        .frame(width: 6.5, height: 6.5)
+                        .shadow(color: (model.error == nil ? Palette.emerald : Palette.red).opacity(0.8), radius: 5)
+                    Text("mata")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(Palette.textPrimary)
+                }
+
+                // Mode & Tab switcher
+                if machine.layoutMode == .radial {
+                    HStack(spacing: 2) {
+                        modeButton("Quotas", active: machine.tab == .quotas) {
+                            withAnimation(IslandStateMachine.popOutSpring) { machine.tab = .quotas }
+                        }
+                        modeButton("Tickets", active: machine.tab == .tickets) {
+                            withAnimation(IslandStateMachine.popOutSpring) { machine.tab = .tickets }
+                        }
+                    }
+                    .padding(2)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.06)))
+                }
+
+                Spacer()
+
+                // Provider C(3, n) quick toggles
+                HStack(spacing: 4) {
+                    ForEach((model.snap?.agents ?? []).filter(hasQuota), id: \.agent) { a in
+                        let on = machine.activeAgents.contains(a.agent)
+                        Button {
+                            withAnimation(IslandStateMachine.popOutSpring) { machine.toggleAgent(a.agent) }
+                        } label: {
+                            ToolGlyph(agent: a.agent, size: 12)
+                                .opacity(on ? 1.0 : 0.28)
+                                .saturation(on ? 1.0 : 0.15)
+                                .frame(width: 22, height: 20)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(on ? agentColor(a.agent).opacity(0.14) : Color.white.opacity(0.03))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(on ? agentColor(a.agent).opacity(0.38) : Color.white.opacity(0.08), lineWidth: 0.75)
+                                )
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Toggle \(toolTitle(a.agent))")
+                    }
+                }
+
+                // Radial / Cockpit Split toggle
+                HeaderIcon(
+                    icon: machine.layoutMode == .radial ? "rectangle.split.2x1" : "circle.grid.2x2",
+                    help: machine.layoutMode == .radial ? "Switch to Cockpit Split" : "Switch to Radial"
+                ) {
+                    withAnimation(IslandStateMachine.popOutSpring) {
+                        machine.layoutMode = machine.layoutMode == .radial ? .split : .radial
+                    }
+                }
+
+                // Pin toggle (blocks auto-retract)
+                Button { machine.togglePin() } label: {
+                    Image(systemName: machine.pinned ? "pin.fill" : "pin")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(machine.pinned ? Palette.peach : Palette.textSecondary)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .help(machine.pinned ? "Unpin HUD" : "Pin HUD")
+
+                // Open watchdog top window
+                HeaderIcon(icon: "terminal", help: "Open watchdog top") { openTop() }
+            }
+
+            // Main Body
+            if model.snap == nil {
+                Text(model.error.map { "Error: \($0)" } ?? "Loading…")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Palette.textSecondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            } else if machine.layoutMode == .split {
+                cockpitSplitBody(agents: agents, spend: spend, fillP: fillP)
+            } else if machine.tab == .tickets {
+                RecessedGlassPane {
+                    TicketsListView(spend: spend, listH: 175, fillProgress: fillP)
+                }
+            } else {
+                radialQuotasBody(agents: agents, fillP: fillP)
+            }
+
+            // Spend Ribbon + Footer
+            VStack(spacing: 6) {
+                if machine.layoutMode == .radial && machine.tab == .quotas && !agents.isEmpty {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("7-Day Spend")
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Palette.textSecondary)
+                        Spacer()
+                        Text(String(format: "$%.2f", spend.totalUsd))
+                            .font(.system(size: 14, weight: .bold).monospacedDigit())
+                            .foregroundStyle(Palette.textPrimary)
+                    }
+                }
+                SpendBar(parts: spend.parts)
+                HStack {
+                    Text("Updated \(shortStamp(model.snap?.stamp))")
+                        .font(.system(size: 10.5, design: .monospaced).monospacedDigit())
+                        .foregroundStyle(Palette.textMuted)
+                    Spacer()
+                    SwipeToSyncPill {
+                        machine.triggerBlueprintSweep()
+                        model.refresh()
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func modeButton(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11, weight: active ? .semibold : .medium))
+                .foregroundStyle(active ? Palette.textPrimary : Palette.textMuted)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(active ? Color.white.opacity(0.12) : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: Radial · Quotas Body (C(3, n): n = 3, 2, 1, 0)
+    @ViewBuilder
+    private func radialQuotasBody(agents: [Agent], fillP: CGFloat) -> some View {
+        if agents.isEmpty {
+            // n = 0 empty state (420 × 210)
+            RecessedGlassPane {
+                VStack(spacing: 10) {
+                    Text("No active quota providers")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Palette.textPrimary)
+                    Text("Restore detected providers or refresh snapshot data.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Palette.textMuted)
+                    Button {
+                        withAnimation(IslandStateMachine.popOutSpring) {
+                            machine.restoreAllAgents(model.snap)
+                        }
+                        model.refresh()
+                    } label: {
+                        Text("Restore Providers")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Palette.bg)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.peach))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            }
+        } else if agents.count == 1 {
+            // n = 1 single hero horizontal split card (444 × 256)
+            let m = GaugeMetrics(agents[0])
+            RecessedGlassPane {
+                HStack(spacing: 18) {
+                    ConcentricQuotaGauge(metrics: m, size: 98, fillProgress: fillP)
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 7) {
+                            ToolGlyph(agent: m.agent, size: 16)
+                            Text(m.title)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(Palette.textPrimary)
+                        }
+                        heroMetricRow(label: "5h", pct: m.inner5h, reset: m.innerReset, est: m.innerEstUsd, color: m.innerColor, fillP: fillP)
+                        heroMetricRow(label: "7d", pct: m.outer7d, reset: m.outerReset, est: m.outerEstUsd, color: m.outerColor, fillP: fillP)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            }
+        } else {
+            // n = 2 (506 × 312) or n = 3 (640 × 312) equal columns
+            HStack(spacing: 10) {
+                ForEach(agents, id: \.agent) { a in
+                    let m = GaugeMetrics(a)
+                    RecessedGlassPane {
+                        VStack(spacing: 8) {
+                            HStack(spacing: 6) {
+                                ToolGlyph(agent: m.agent, size: 14)
+                                Text(m.title)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(Palette.textPrimary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            ConcentricQuotaGauge(metrics: m, size: 84, fillProgress: fillP)
+                            VStack(spacing: 3) {
+                                compactStatRow(label: "5h", pct: m.inner5h, reset: m.innerReset, color: m.innerColor)
+                                compactStatRow(label: "7d", pct: m.outer7d, reset: m.outerReset, color: m.outerColor)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func heroMetricRow(label: String, pct: Double, reset: Int?, est: Double?, color: Color, fillP: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(label)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Palette.textMuted)
+                Text("\(Int(pct.rounded()))%")
+                    .font(.system(size: 12, weight: .bold).monospacedDigit())
+                    .foregroundStyle(color)
+                Text(countdown(reset))
+                    .font(.system(size: 10.5, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(Palette.textSecondary)
+                Spacer()
+                Text(est.map { String(format: "≈ $%.0f", $0) } ?? "—")
+                    .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(Palette.textSecondary)
+            }
+            SmoothBar(pct: pct, color: color, fillProgress: fillP, height: 5)
+        }
+    }
+
+    private func compactStatRow(label: String, pct: Double, reset: Int?, color: Color) -> some View {
+        HStack(spacing: 5) {
+            Text(label)
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(Palette.textMuted)
+                .frame(width: 18, alignment: .leading)
+            Text("\(Int(pct.rounded()))%")
+                .font(.system(size: 11, weight: .bold).monospacedDigit())
+                .foregroundStyle(color)
+                .frame(width: 30, alignment: .trailing)
+            Spacer(minLength: 2)
+            Text(countdown(reset))
+                .font(.system(size: 10, design: .monospaced).monospacedDigit())
+                .foregroundStyle(Palette.textSecondary)
+                .lineLimit(1)
+        }
+    }
+
+    // MARK: Cockpit Split Body (Left 1.28fr provider bars | Right 1fr scrollable Tickets)
+    private func cockpitSplitBody(agents: [Agent], spend: FilteredSpend, fillP: CGFloat) -> some View {
+        let listH: CGFloat = agents.count >= 3 ? 168 : (agents.count == 2 ? 138 : 118)
+        return GeometryReader { g in
+            let leftW = (g.size.width - 10) * (1.28 / 2.28)
+            let rightW = g.size.width - 10 - leftW
+            HStack(spacing: 10) {
+                RecessedGlassPane {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(agents, id: \.agent) { a in
+                            let m = GaugeMetrics(a)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    ToolGlyph(agent: m.agent, size: 13)
+                                    Text(m.title)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(Palette.textPrimary)
+                                    Spacer()
+                                    Text("5h \(Int(m.inner5h.rounded()))%")
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced).monospacedDigit())
+                                        .foregroundStyle(m.innerColor)
+                                    Text("7d \(Int(m.outer7d.rounded()))%")
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced).monospacedDigit())
+                                        .foregroundStyle(m.outerColor)
+                                }
+                                HStack(spacing: 6) {
+                                    SmoothBar(pct: m.inner5h, color: m.innerColor, fillProgress: fillP, height: 4)
+                                    SmoothBar(pct: m.outer7d, color: m.outerColor, fillProgress: fillP, height: 4)
+                                }
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+                .frame(width: leftW)
+
+                RecessedGlassPane {
+                    TicketsListView(spend: spend, listH: listH, fillProgress: fillP)
+                }
+                .frame(width: rightW)
+            }
+        }
+    }
+}
+
+/// Icon-only header button (SF Symbol, tooltip via .help).
 struct HeaderIcon: View {
     let icon: String; let help: String; let action: () -> Void
     var body: some View {
         Button(action: action) {
-            Image(systemName: icon).font(.system(size: 16))
-                .foregroundStyle(.secondary).frame(width: 18, height: 18).contentShape(Rectangle())
+            Image(systemName: icon).font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Palette.textSecondary).frame(width: 20, height: 20).contentShape(Rectangle())
         }.buttonStyle(.plain).help(help)
+    }
+}
+
+// MARK: - DropdownView (MenuBarExtra wrapper using the same Liquid Glass Island)
+
+struct DropdownView: View {
+    @ObservedObject var model: Model
+    @StateObject private var machine = IslandStateMachine(initialState: .expanded)
+    var openTop: () -> Void = {}
+
+    var body: some View {
+        DynamicIslandView(model: model, machine: machine, openTop: openTop)
+            .padding(.bottom, 6)
+            .background(Palette.bg)
+    }
+}
+
+// MARK: - Native Borderless Non-Activating NSPanel + NSTrackingArea (Section 6)
+
+@MainActor
+final class IslandTrackingHostView: NSView {
+    weak var machine: IslandStateMachine?
+    private var tracking: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        machine?.mouseEntered()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        machine?.mouseExited()
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let nx = max(0, min(1, p.x / bounds.width))
+        let ny = max(0, min(1, 1.0 - (p.y / bounds.height)))
+        machine?.pointerNorm = CGPoint(x: nx, y: ny)
+    }
+}
+
+@MainActor
+final class DynamicIslandPanelController {
+    static let shared = DynamicIslandPanelController()
+    private var panel: NSPanel?
+    let machine = IslandStateMachine(initialState: .dormant)
+    private var globalMonitor: Any?
+
+    func install(model: Model) {
+        guard panel == nil else { return }
+        let maxW: CGFloat = 720
+        let maxH: CGFloat = 380
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        let screenFrame = screen?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        var centerX = screenFrame.midX
+        if let s = screen, let left = s.auxiliaryTopLeftArea, let right = s.auxiliaryTopRightArea {
+            centerX = (left.maxX + right.minX) / 2
+        }
+        let rect = NSRect(x: centerX - maxW / 2, y: screenFrame.maxY - maxH, width: maxW, height: maxH)
+
+        let p = NSPanel(
+            contentRect: rect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.ignoresMouseEvents = false
+
+        let host = IslandTrackingHostView(frame: NSRect(x: 0, y: 0, width: maxW, height: maxH))
+        host.machine = machine
+        let swiftUIView = NSHostingView(rootView:
+            DynamicIslandView(model: model, machine: machine) {
+                TopWindow.show(model)
+            }
+            .frame(width: maxW, height: maxH, alignment: .top)
+        )
+        swiftUIView.frame = host.bounds
+        swiftUIView.autoresizingMask = [.width, .height]
+        host.addSubview(swiftUIView)
+        p.contentView = host
+        p.orderFrontRegardless()
+        panel = p
+
+        // Proximity glow monitor (<155pt from notch center)
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let panel = self.panel else { return }
+                let loc = NSEvent.mouseLocation
+                let notchCenter = CGPoint(x: panel.frame.midX, y: panel.frame.maxY - 15)
+                let dist = hypot(loc.x - notchCenter.x, loc.y - notchCenter.y)
+                self.machine.updateProximity(distance: dist)
+            }
+        }
     }
 }
 
@@ -556,28 +1732,8 @@ struct QuotaCard: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10).fill(c.opacity(0.10)))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(c.opacity(0.35)))
-    }
-}
-
-struct Pill: View {
-    let text: String; let color: Color; var mono = false
-    var body: some View {
-        Text(text).font(.system(size: 11, weight: .medium, design: mono ? .monospaced : .default))
-            .foregroundStyle(color).padding(.horizontal, 6).padding(.vertical, 2)
-            .background(RoundedRectangle(cornerRadius: 4).fill(color.opacity(0.14)))
-            .overlay(RoundedRectangle(cornerRadius: 4).stroke(color.opacity(0.45)))
-    }
-}
-
-struct Glyph: View {
-    let provider: String
-    var body: some View {
-        let c = providerColor(provider)
-        Text(String(providerName(provider).prefix(1))).font(.system(size: 10, weight: .bold))
-            .foregroundStyle(c).frame(width: 18, height: 18)
-            .background(Circle().fill(c.opacity(0.18)))
+        .background(RoundedRectangle(cornerRadius: 15, style: .continuous).fill(Color.white.opacity(0.045)))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(c.opacity(0.32)))
     }
 }
 
@@ -591,8 +1747,8 @@ struct Section<Content: View, Trailing: View>: View {
             content
         }
         .padding(16)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.03)))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.line))
+        .background(RoundedRectangle(cornerRadius: 15, style: .continuous).fill(Color.white.opacity(0.04)))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(Palette.line))
     }
 }
 
@@ -605,8 +1761,8 @@ struct KeyButton: View {
                 Text(key).foregroundStyle(.secondary)
                 Text(title)
             }.font(.system(size: 12.5)).padding(.horizontal, 10).padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.05)))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.15)))
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.05)))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.14)))
         }.buttonStyle(.plain)
     }
 }
@@ -627,7 +1783,7 @@ struct TopWindowView: View {
         }
         .frame(minWidth: 1100, idealWidth: 1280)
         .background(Palette.bg)
-        .foregroundStyle(.white)
+        .foregroundStyle(Palette.textPrimary)
         .environment(\.colorScheme, .dark)
     }
 
@@ -635,15 +1791,12 @@ struct TopWindowView: View {
         HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text("watchdog top").font(.system(size: 15, weight: .bold))
-                    HStack(spacing: 4) {
-                        Circle().fill(Palette.green).frame(width: 6, height: 6)
-                        Text("Live Monitor").font(.system(size: 11, weight: .medium))
-                    }.foregroundStyle(Palette.green).padding(.horizontal, 8).padding(.vertical, 2)
-                        .background(Capsule().fill(Palette.green.opacity(0.15)))
+                    Circle().fill(Palette.emerald).frame(width: 6.5, height: 6.5)
+                        .shadow(color: Palette.emerald.opacity(0.8), radius: 4)
+                    Text("mata · watchdog top").font(.system(size: 15, weight: .bold))
                 }
                 Text(model.snap?.stamp ?? "-").font(.system(size: 12).monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Palette.textSecondary)
             }
             Spacer()
             KeyButton(icon: "command", key: "Q", title: "Quit") { NSApplication.shared.terminate(nil) }
@@ -673,16 +1826,20 @@ struct TopWindowView: View {
         let total = period == "7d" ? s.usd_7d : (s.usd_today ?? 0)
         let top = rows.compactMap { $0.usd }.max() ?? 0
         return Section(title: period == "7d" ? "LAST 7 DAYS BY AGENT/MODEL" : "TODAY BY AGENT/MODEL") {
-            Pill(text: String(format: "Total $%.2f", total), color: Palette.green)
+            Text(String(format: "Total $%.2f", total))
+                .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                .foregroundStyle(Palette.emerald)
         } content: {
             VStack(spacing: 9) {
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, r in
                     let prov = r.provider ?? (r.agent == "cc" ? "anthropic" : "openai")
                     HStack(spacing: 10) {
-                        Glyph(provider: prov)
+                        ToolGlyph(agent: prov, size: 16)
                         Text(r.model).font(.system(size: 13)).frame(width: 230, alignment: .leading)
-                        Pill(text: prov == "anthropic" ? "[Claude-Code] Anthropic" : prov == "openai"
-                             ? "[Codex] OpenAI" : prov == "google" ? "[Antigravity] Google" : providerName(prov), color: providerColor(prov))
+                        Text(prov == "anthropic" ? "[Claude-Code] Anthropic" : prov == "openai"
+                             ? "[Codex] OpenAI" : prov == "google" ? "[Antigravity] Google" : providerName(prov))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(providerColor(prov))
                             .frame(width: 190, alignment: .trailing)
                         Text("\(tokens(r.tokens)) tokens").font(.system(size: 12.5).monospacedDigit())
                             .frame(width: 170, alignment: .trailing)
@@ -716,24 +1873,24 @@ struct TopWindowView: View {
             }
         }
         return Section(title: "TICKETS") {
-            Text("\(n) tickets").font(.system(size: 12)).foregroundStyle(.secondary)
+            Text("\(n) tickets").font(.system(size: 12)).foregroundStyle(Palette.textSecondary)
         } content: {
             VStack(spacing: 8) {
                 HStack(spacing: 0) {
                     ForEach(0..<cols.count, id: \.self) { i in
                         cell(i, Text(cols[i].0).font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.secondary))
+                            .foregroundStyle(Palette.textSecondary))
                     }
                 }
                 ForEach(Array(ts.enumerated()), id: \.offset) { _, t in
                     HStack(spacing: 0) {
                         cell(0, Text(t.ticket))
-                        cell(1, Pill(text: agentShort(t.agent), color: t.provider.lowercased() == "strata"
-                            ? Palette.strata : agentColor(t.agent)))
+                        cell(1, Text(agentShort(t.agent))
+                            .foregroundStyle(t.provider.lowercased() == "strata" ? Palette.strata : agentColor(t.agent)))
                         cell(2, Text(providerName(t.provider)).foregroundStyle(
-                            t.provider.lowercased() == "strata" ? Palette.strata : Color.primary))
+                            t.provider.lowercased() == "strata" ? Palette.strata : Palette.textPrimary))
                         cell(3, Text(t.model).lineLimit(1))
-                        cell(4, Pill(text: t.effort.uppercased(), color: effortColor(t.effort)))
+                        cell(4, Text(t.effort.uppercased()).foregroundStyle(effortColor(t.effort)))
                         cell(5, Text(weekPct(t.week_pct)))
                         cell(6, Text(tokens(t.tokens)))
                         cell(7, Text(usd(t.usd)))
@@ -744,7 +1901,7 @@ struct TopWindowView: View {
     }
 }
 
-// MARK: - Window + app wiring
+// MARK: - Window + App Wiring
 
 @MainActor
 final class TopWindow {
@@ -771,8 +1928,11 @@ final class TopWindow {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ n: Notification) {
-        if CommandLine.arguments.contains("--window") {
-            Task { @MainActor in TopWindow.show(SharedModel.model) }
+        Task { @MainActor in
+            DynamicIslandPanelController.shared.install(model: SharedModel.model)
+            if CommandLine.arguments.contains("--window") {
+                TopWindow.show(SharedModel.model)
+            }
         }
     }
 }
@@ -797,6 +1957,133 @@ struct WatchdogBarApp: App {
 
 nonisolated(unsafe) var previewMode = false
 
+// MARK: - Headless Self-Test (--self-test <suite> --fixture <json>)
+
+@MainActor
+func runSelfTest(suite: String, fixture: String?) -> Int32 {
+    func loadSnap() -> Snapshot? {
+        guard let fixture else { return nil }
+        return try? JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: URL(fileURLWithPath: fixture)))
+    }
+    func printJSON(_ obj: Any) -> Int32 {
+        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+              let str = String(data: data, encoding: .utf8) else { return 1 }
+        print(str)
+        return 0
+    }
+    func sz(_ s: CGSize) -> [Int] { [Int(s.width), Int(s.height)] }
+
+    switch suite {
+    case "geometry":
+        let out: [String: Any] = [
+            "dormant": sz(IslandGeometry.size(state: .dormant, mode: .radial, tab: .quotas, activeCount: 3)),
+            "peek": sz(IslandGeometry.size(state: .peek, mode: .radial, tab: .quotas, activeCount: 3)),
+            "radial_quotas_3": sz(IslandGeometry.size(state: .expanded, mode: .radial, tab: .quotas, activeCount: 3)),
+            "radial_quotas_2": sz(IslandGeometry.size(state: .expanded, mode: .radial, tab: .quotas, activeCount: 2)),
+            "radial_quotas_1": sz(IslandGeometry.size(state: .expanded, mode: .radial, tab: .quotas, activeCount: 1)),
+            "radial_quotas_0": sz(IslandGeometry.size(state: .expanded, mode: .radial, tab: .quotas, activeCount: 0)),
+            "radial_tickets": sz(IslandGeometry.size(state: .expanded, mode: .radial, tab: .tickets, activeCount: 3)),
+            "split_3": sz(IslandGeometry.size(state: .expanded, mode: .split, tab: .quotas, activeCount: 3)),
+            "split_2": sz(IslandGeometry.size(state: .expanded, mode: .split, tab: .quotas, activeCount: 2)),
+            "split_1": sz(IslandGeometry.size(state: .expanded, mode: .split, tab: .quotas, activeCount: 1)),
+        ]
+        return printJSON(out)
+
+    case "gauges":
+        guard let snap = loadSnap() else { return 1 }
+        var out: [String: Any] = [:]
+        for a in snap.agents where hasQuota(a) {
+            let m = GaugeMetrics(a)
+            out[a.agent] = [
+                "outer_7d": m.outer7d,
+                "inner_5h": m.inner5h,
+                "outer_hex": m.outerHex,
+                "inner_hex": m.innerHex,
+            ]
+        }
+        return printJSON(out)
+
+    case "tickets":
+        guard let snap = loadSnap() else { return 1 }
+        let all = filteredSpend(snap, activeAgents: ["cc", "cx", "gm"])
+        let ccOnly = filteredSpend(snap, activeAgents: ["cc"])
+        let fills = all.rows.map { all.fillRatio(for: $0) }
+        let out: [String: Any] = [
+            "all_count": all.rows.count,
+            "all_total": all.totalUsd,
+            "top_fill": fills.first ?? 0,
+            "min_fill": fills.min() ?? 0,
+            "cc_only_count": ccOnly.rows.count,
+            "cc_only_total": ccOnly.totalUsd,
+            "cc_only_agents": ccOnly.rows.map(\.agent),
+        ]
+        return printJSON(out)
+
+    case "state_machine":
+        let sm = IslandStateMachine()
+        let initial = sm.state.rawValue
+        sm.updateProximity(distance: 100)
+        let prox = sm.proximityGlow
+
+        sm.hoverMode = .hoverAuto
+        sm.mouseEntered()
+        let afterEnterAuto = sm.state.rawValue
+
+        sm.retractNow()
+        sm.hoverMode = .hoverPeek
+        sm.mouseEntered()
+        let afterEnterPeek = sm.state.rawValue
+        sm.clickIsland()
+        let afterPeekClick = sm.state.rawValue
+
+        // Test 240ms grace timer
+        sm.mouseExited()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        let duringGrace = sm.state.rawValue
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        let afterGrace = sm.state.rawValue
+
+        // Test cancelling grace timer on re-enter
+        sm.expand()
+        sm.mouseExited()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        sm.mouseEntered()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        let afterCancelled = sm.state.rawValue
+
+        // Test pinned blocks retract
+        sm.pinned = true
+        sm.mouseExited()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.30))
+        let pinnedAfterExit = sm.state.rawValue
+
+        let out: [String: Any] = [
+            "initial": initial,
+            "proximity_glow": prox,
+            "after_enter_auto": afterEnterAuto,
+            "after_enter_peek": afterEnterPeek,
+            "after_peek_click": afterPeekClick,
+            "grace_ms": IslandStateMachine.graceDurationMs,
+            "during_grace": duringGrace,
+            "after_grace": afterGrace,
+            "after_cancelled_grace": afterCancelled,
+            "pinned_after_exit": pinnedAfterExit,
+        ]
+        return printJSON(out)
+
+    case "logos":
+        let keys = ["cc", "anthropic", "cx", "openai", "gm", "google", "strata"]
+        var out: [String: Bool] = [:]
+        for k in keys {
+            out[k] = toolLogo(k) != nil
+        }
+        return printJSON(out)
+
+    default:
+        return 2
+    }
+}
+
 // MARK: - Offscreen preview (no TCC: ImageRenderer only)
 
 @MainActor
@@ -820,12 +2107,39 @@ func renderPreview(dir: String, fixture: String?) -> Int32 {
         let path = (dir as NSString).appendingPathComponent(name)
         do { try png.write(to: URL(fileURLWithPath: path)); print(path); return true } catch { return false }
     }
+
+    func renderIsland(
+        state: IslandState,
+        mode: IslandLayoutMode = .radial,
+        tab: IslandTab = .quotas,
+        agents: Set<String> = ["cc", "cx", "gm"],
+        name: String
+    ) -> Bool {
+        let m = IslandStateMachine(initialState: state)
+        m.layoutMode = mode
+        m.tab = tab
+        m.activeAgents = agents
+        let view = DynamicIslandView(model: model, machine: m)
+            .padding(.horizontal, 28)
+            .padding(.bottom, 32)
+            .background(Color(hex: 0x07090F))
+        return save(view, name)
+    }
+
     let title = TitleView(rule: TitleRule(snap), failed: false).padding(6)
-        .background(Color(hex: 0x2B2F36)).environment(\.colorScheme, .dark)
+        .background(Color(hex: 0x161925)).environment(\.colorScheme, .dark)
     let ok = save(VStack(alignment: .trailing, spacing: 8) { title; DropdownView(model: model) }
-                    .padding(10).background(Color(hex: 0x0F1115)), "dropdown.png")
+                    .padding(14).background(Color(hex: 0x07090F)), "dropdown.png")
         && save(TopWindowView(model: model).frame(width: 1280).fixedSize(horizontal: false, vertical: true),
                 "window.png")
+        && renderIsland(state: .dormant, name: "island-dormant.png")
+        && renderIsland(state: .peek, name: "island-peek.png")
+        && renderIsland(state: .expanded, mode: .radial, tab: .quotas, agents: ["cc", "cx", "gm"], name: "island-radial-3.png")
+        && renderIsland(state: .expanded, mode: .radial, tab: .quotas, agents: ["cc", "cx"], name: "island-radial-2.png")
+        && renderIsland(state: .expanded, mode: .radial, tab: .quotas, agents: ["cc"], name: "island-radial-1.png")
+        && renderIsland(state: .expanded, mode: .radial, tab: .quotas, agents: [], name: "island-radial-0.png")
+        && renderIsland(state: .expanded, mode: .radial, tab: .tickets, agents: ["cc", "cx", "gm"], name: "island-tickets.png")
+        && renderIsland(state: .expanded, mode: .split, tab: .quotas, agents: ["cc", "cx", "gm"], name: "island-split-3.png")
     return ok ? 0 : 1
 }
 
@@ -833,6 +2147,12 @@ func renderPreview(dir: String, fixture: String?) -> Int32 {
 enum Main {
     static func main() {
         let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--self-test"), i + 1 < args.count {
+            var fixture: String?
+            if let f = args.firstIndex(of: "--fixture"), f + 1 < args.count { fixture = args[f + 1] }
+            let code = MainActor.assumeIsolated { runSelfTest(suite: args[i + 1], fixture: fixture) }
+            exit(code)
+        }
         if let i = args.firstIndex(of: "--render-preview"), i + 1 < args.count {
             var fixture: String?
             if let f = args.firstIndex(of: "--fixture"), f + 1 < args.count { fixture = args[f + 1] }
