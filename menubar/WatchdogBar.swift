@@ -7,6 +7,7 @@
 //                                                run headless layout/state-machine checks and print JSON
 import SwiftUI
 import AppKit
+import Combine
 
 // MARK: - Snapshot JSON (additive fields are optional)
 
@@ -278,10 +279,22 @@ enum IslandGeometry {
         }
     }
 
-    static func size(state: IslandState, mode: IslandLayoutMode, tab: IslandTab, activeCount: Int) -> CGSize {
+    static func dormantSize(partCount: Int) -> CGSize {
+        guard partCount > 0 else { return notchSize }
+        let w = max(notchSize.width, CGFloat(52 + partCount * 54 + max(0, partCount - 1) * 10))
+        return CGSize(width: w, height: notchSize.height)
+    }
+
+    static func size(
+        state: IslandState,
+        mode: IslandLayoutMode,
+        tab: IslandTab,
+        activeCount: Int,
+        dormantPartCount: Int = 0
+    ) -> CGSize {
         switch state {
         case .dormant:
-            return notchSize
+            return dormantSize(partCount: dormantPartCount)
         case .peek:
             return peekSize
         case .expanded:
@@ -302,6 +315,37 @@ enum IslandGeometry {
                 }
             }
         }
+    }
+
+    static func hitSize(
+        state: IslandState,
+        mode: IslandLayoutMode,
+        tab: IslandTab,
+        activeCount: Int,
+        dormantPartCount: Int = 0
+    ) -> CGSize {
+        let base = size(state: state, mode: mode, tab: tab, activeCount: activeCount, dormantPartCount: dormantPartCount)
+        if state == .expanded {
+            return CGSize(
+                width: base.width + outerFramePadding.leading + outerFramePadding.trailing,
+                height: base.height + outerFramePadding.top + outerFramePadding.bottom
+            )
+        }
+        return base
+    }
+
+    static func hitRect(
+        in bounds: NSRect,
+        state: IslandState,
+        mode: IslandLayoutMode,
+        tab: IslandTab,
+        activeCount: Int,
+        dormantPartCount: Int = 0
+    ) -> NSRect {
+        let sz = hitSize(state: state, mode: mode, tab: tab, activeCount: activeCount, dormantPartCount: dormantPartCount)
+        let x = (bounds.width - sz.width) / 2
+        let y = bounds.height - sz.height
+        return NSRect(x: x, y: y, width: sz.width, height: sz.height)
     }
 }
 
@@ -1061,12 +1105,17 @@ struct DynamicIslandView: View {
         (model.snap?.agents ?? []).filter { hasQuota($0) && machine.activeAgents.contains($0.agent) }
     }
 
+    private var dormantRule: TitleRule {
+        TitleRule(model.snap)
+    }
+
     private var targetSize: CGSize {
         IslandGeometry.size(
             state: machine.state,
             mode: machine.layoutMode,
             tab: machine.tab,
-            activeCount: activeQuotaAgents.count
+            activeCount: activeQuotaAgents.count,
+            dormantPartCount: dormantRule.parts.count
         )
     }
 
@@ -1184,10 +1233,33 @@ struct DynamicIslandView: View {
         }
     }
 
-    // MARK: Dormant Layer (154 × 31 pt)
+    // MARK: Dormant Layer (compact provider logos + 5h usage %, centered on notch)
     private var dormantLayer: some View {
-        VStack(spacing: 0) {
-            Spacer()
+        let rule = TitleRule(model.snap)
+        let size = IslandGeometry.dormantSize(partCount: rule.parts.count)
+        return ZStack(alignment: .bottom) {
+            if !rule.parts.isEmpty {
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(model.error == nil ? rule.dot : Palette.red)
+                        .frame(width: 5.5, height: 5.5)
+                        .shadow(color: (model.error == nil ? rule.dot : Palette.red).opacity(0.8), radius: 3)
+                    ForEach(Array(rule.parts.enumerated()), id: \.offset) { _, p in
+                        HStack(spacing: 4) {
+                            ToolGlyph(agent: p.agent, size: 12)
+                            Text(p.text)
+                                .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(agentColor(p.agent))
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                .padding(.bottom, 3)
+            }
+
             Capsule()
                 .fill(LinearGradient(
                     colors: [Palette.blue.opacity(0.6), Palette.violet.opacity(0.9), Palette.peach.opacity(0.85)],
@@ -1196,9 +1268,9 @@ struct DynamicIslandView: View {
                 .frame(width: 28, height: 2)
                 .opacity(breathe ? 0.92 : 0.35)
                 .shadow(color: Palette.violet.opacity(0.75), radius: 4, y: 0)
-                .padding(.bottom, 4)
+                .padding(.bottom, 3)
         }
-        .frame(width: IslandGeometry.notchSize.width, height: IslandGeometry.notchSize.height)
+        .frame(width: size.width, height: size.height)
         .contentShape(Rectangle())
         .onTapGesture { machine.clickIsland() }
     }
@@ -1569,14 +1641,38 @@ struct DropdownView: View {
 @MainActor
 final class IslandTrackingHostView: NSView {
     weak var machine: IslandStateMachine?
+    weak var model: Model?
     private var tracking: NSTrackingArea?
+    private var isPointerInsideHitRect: Bool = false
+
+    func currentHitRect() -> NSRect {
+        guard let machine else { return .zero }
+        let activeCount = (model?.snap?.agents ?? [])
+            .filter { hasQuota($0) && machine.activeAgents.contains($0.agent) }
+            .count
+        let dormantCount = TitleRule(model?.snap).parts.count
+        return IslandGeometry.hitRect(
+            in: bounds,
+            state: machine.state,
+            mode: machine.layoutMode,
+            tab: machine.tab,
+            activeCount: activeCount,
+            dormantPartCount: dormantCount
+        )
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = superview != nil ? convert(point, from: superview) : point
+        guard currentHitRect().contains(local) else { return nil }
+        return super.hitTest(point)
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
         let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            rect: currentHitRect(),
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways],
             owner: self,
             userInfo: nil
         )
@@ -1584,20 +1680,43 @@ final class IslandTrackingHostView: NSView {
         tracking = area
     }
 
+    func handlePointerMove(pointInView p: CGPoint) {
+        let rect = currentHitRect()
+        let inside = rect.contains(p)
+        if inside {
+            let nx = max(0, min(1, (p.x - rect.minX) / max(1, rect.width)))
+            let ny = max(0, min(1, 1.0 - ((p.y - rect.minY) / max(1, rect.height))))
+            machine?.pointerNorm = CGPoint(x: nx, y: ny)
+            if !isPointerInsideHitRect {
+                isPointerInsideHitRect = true
+                machine?.mouseEntered()
+            }
+        } else {
+            if isPointerInsideHitRect {
+                isPointerInsideHitRect = false
+                machine?.mouseExited()
+            }
+            if machine?.state == .dormant {
+                let notchCenter = CGPoint(x: bounds.midX, y: bounds.maxY - IslandGeometry.notchSize.height / 2)
+                let dist = hypot(p.x - notchCenter.x, p.y - notchCenter.y)
+                machine?.updateProximity(distance: dist)
+            }
+        }
+    }
+
     override func mouseEntered(with event: NSEvent) {
-        machine?.mouseEntered()
+        let p = convert(event.locationInWindow, from: nil)
+        handlePointerMove(pointInView: p)
     }
 
     override func mouseExited(with event: NSEvent) {
-        machine?.mouseExited()
+        let p = convert(event.locationInWindow, from: nil)
+        handlePointerMove(pointInView: p)
     }
 
     override func mouseMoved(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        guard bounds.width > 0, bounds.height > 0 else { return }
-        let nx = max(0, min(1, p.x / bounds.width))
-        let ny = max(0, min(1, 1.0 - (p.y / bounds.height)))
-        machine?.pointerNorm = CGPoint(x: nx, y: ny)
+        handlePointerMove(pointInView: p)
     }
 }
 
@@ -1605,8 +1724,22 @@ final class IslandTrackingHostView: NSView {
 final class DynamicIslandPanelController {
     static let shared = DynamicIslandPanelController()
     private var panel: NSPanel?
+    private var hostView: IslandTrackingHostView?
     let machine = IslandStateMachine(initialState: .dormant)
     private var globalMonitor: Any?
+    private var localMonitor: Any?
+    private var cancellables: Set<AnyCancellable> = []
+
+    private func syncPointer() {
+        guard let panel, let host = hostView else { return }
+        let loc = NSEvent.mouseLocation
+        let ptInPanel = CGPoint(x: loc.x - panel.frame.minX, y: loc.y - panel.frame.minY)
+        let inside = host.currentHitRect().contains(ptInPanel)
+        if panel.ignoresMouseEvents == inside {
+            panel.ignoresMouseEvents = !inside
+        }
+        host.handlePointerMove(pointInView: ptInPanel)
+    }
 
     func install(model: Model) {
         guard panel == nil else { return }
@@ -1631,10 +1764,11 @@ final class DynamicIslandPanelController {
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = false
-        p.ignoresMouseEvents = false
+        p.ignoresMouseEvents = true
 
         let host = IslandTrackingHostView(frame: NSRect(x: 0, y: 0, width: maxW, height: maxH))
         host.machine = machine
+        host.model = model
         let swiftUIView = NSHostingView(rootView:
             DynamicIslandView(model: model, machine: machine) {
                 TopWindow.show(model)
@@ -1647,16 +1781,31 @@ final class DynamicIslandPanelController {
         p.contentView = host
         p.orderFrontRegardless()
         panel = p
+        hostView = host
 
-        // Proximity glow monitor (<155pt from notch center)
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, let panel = self.panel else { return }
-                let loc = NSEvent.mouseLocation
-                let notchCenter = CGPoint(x: panel.frame.midX, y: panel.frame.maxY - 15)
-                let dist = hypot(loc.x - notchCenter.x, loc.y - notchCenter.y)
-                self.machine.updateProximity(distance: dist)
+        // Keep tracking rect and click-through in sync when island state or snapshot changes
+        machine.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.hostView?.updateTrackingAreas()
+                self?.syncPointer()
             }
+            .store(in: &cancellables)
+        model.$snap
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.hostView?.updateTrackingAreas()
+                self?.syncPointer()
+            }
+            .store(in: &cancellables)
+
+        // Hit-zone hover & click-through + proximity glow (<155pt, glow only)
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
+            Task { @MainActor in self?.syncPointer() }
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+            Task { @MainActor in self?.syncPointer() }
+            return event
         }
     }
 }
@@ -2077,6 +2226,76 @@ func runSelfTest(suite: String, fixture: String?) -> Int32 {
         for k in keys {
             out[k] = toolLogo(k) != nil
         }
+        return printJSON(out)
+
+    case "island_hover":
+        guard let snap = loadSnap() else { return 1 }
+        let model = Model(fixed: snap)
+        let sm = IslandStateMachine(initialState: .dormant)
+        let host = IslandTrackingHostView(frame: NSRect(x: 0, y: 0, width: 720, height: 380))
+        host.machine = sm
+        host.model = model
+        let child = NSView(frame: host.bounds)
+        host.addSubview(child)
+        host.updateTrackingAreas()
+
+        let initialState = sm.state.rawValue
+        let dormRect = host.currentHitRect()
+        let outsideBelow = CGPoint(x: dormRect.midX, y: dormRect.minY - 100)
+        let outsideLeft = CGPoint(x: dormRect.minX - 100, y: dormRect.midY)
+        let insideDorm = CGPoint(x: dormRect.midX, y: dormRect.midY)
+
+        // S1: outside bar by 100pt does NOT expand (even when proximityGlow activates)
+        host.handlePointerMove(pointInView: outsideBelow)
+        let stateOutsideBelow = sm.state.rawValue
+        let proxOutsideBelow = sm.proximityGlow
+        host.handlePointerMove(pointInView: outsideLeft)
+        let stateOutsideLeft = sm.state.rawValue
+
+        // S3 (dormant): transparent area hitTest is nil; bar interior hitTest is non-nil
+        let hitOutDormBelowNil = host.hitTest(outsideBelow) == nil
+        let hitOutDormLeftNil = host.hitTest(outsideLeft) == nil
+        let hitInDormNonNil = host.hitTest(insideDorm) != nil
+
+        // S2: moving inside bar expands; hitRect grows to expanded size
+        host.handlePointerMove(pointInView: insideDorm)
+        let stateInsideBar = sm.state.rawValue
+        let expRect = host.currentHitRect()
+
+        // S3 (expanded): transparent corner hitTest is nil; expanded interior hitTest is non-nil
+        let outsideExpanded = CGPoint(x: 10, y: 10)
+        let insideExpanded = CGPoint(x: expRect.midX, y: expRect.midY)
+        let hitOutExpNil = host.hitTest(outsideExpanded) == nil
+        let hitInExpNonNil = host.hitTest(insideExpanded) != nil
+
+        // S2: leaving expanded hitRect triggers 240ms grace timer before retracting
+        host.handlePointerMove(pointInView: outsideExpanded)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        let stateDuringGrace = sm.state.rawValue
+        RunLoop.main.run(until: Date().addingTimeInterval(0.26))
+        let stateAfterGrace = sm.state.rawValue
+
+        // S4: dormant compact parts match TitleRule(snap)
+        let parts = TitleRule(snap).parts.map { ["agent": $0.agent, "text": $0.text] }
+
+        func rectArr(_ r: NSRect) -> [Double] { [r.origin.x, r.origin.y, r.size.width, r.size.height] }
+        let out: [String: Any] = [
+            "initial_state": initialState,
+            "dormant_hit_rect": rectArr(dormRect),
+            "expanded_hit_rect": rectArr(expRect),
+            "state_outside_below_100": stateOutsideBelow,
+            "state_outside_left_100": stateOutsideLeft,
+            "proximity_glow_outside_below_100": proxOutsideBelow,
+            "state_inside_bar": stateInsideBar,
+            "state_during_grace": stateDuringGrace,
+            "state_after_grace": stateAfterGrace,
+            "hit_outside_dormant_below_nil": hitOutDormBelowNil,
+            "hit_outside_dormant_left_nil": hitOutDormLeftNil,
+            "hit_inside_dormant_non_nil": hitInDormNonNil,
+            "hit_outside_expanded_nil": hitOutExpNil,
+            "hit_inside_expanded_non_nil": hitInExpNonNil,
+            "dormant_parts": parts,
+        ]
         return printJSON(out)
 
     default:
