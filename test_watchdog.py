@@ -1168,11 +1168,53 @@ class BDD(Base):
         self.assertAlmostEqual(y + h, 380.0, places=1)
 
         sw = self.bar_swift()
-        m_dormant = re.search(r"private var dormantLayer: some View \{.*?^\s{4}\}", sw, re.S | re.M)
-        self.assertIsNotNone(m_dormant, "dormantLayer not found")
+        m_dormant = re.search(r"private var dormantLayer: some View \{.*?private func dormantItemView.*?^\s{4}\}", sw, re.S | re.M)
+        self.assertIsNotNone(m_dormant, "dormantLayer / dormantItemView not found")
         self.assertIn("TitleRule(model.snap)", m_dormant.group(0))
         self.assertIn("ToolGlyph(agent:", m_dormant.group(0))
         self.assertIn("agentColor(", m_dormant.group(0))
+
+    def test_AGENTS_493_S5_notch_split_no_overlap(self):
+        d = self.bar_self_test("notch_dormant")
+        # Notch rect (208 x 37.5) centered at top of 720 x 380 panel
+        nx, ny, nw, nh = d["notch_rect"]
+        bx, by, bw, bh = d["bar_rect"]
+        self.assertAlmostEqual(nw, 208.0, places=1)
+        self.assertAlmostEqual(nh, 37.5, places=1)
+        self.assertAlmostEqual(bh, 37.5, places=1)
+        self.assertGreater(bw, nw)
+        self.assertAlmostEqual(bx + bw / 2.0, 360.0, places=1)
+        self.assertAlmostEqual(by + bh, 380.0, places=1)
+
+        # Left side has cc, right side has cx & gm
+        self.assertEqual([p["agent"] for p in d["left_items"]], ["cc"])
+        self.assertEqual([p["agent"] for p in d["right_items"]], ["cx", "gm"])
+
+        # Every % item frame must be inside bar_rect and NOT intersect notch_rect
+        items = d["item_frames"]
+        self.assertEqual(len(items), 3)
+        for item in items:
+            ix, iy, iw, ih = item["rect"]
+            self.assertGreater(iw, 0)
+            self.assertGreater(ih, 0)
+            self.assertGreaterEqual(ix, bx)
+            self.assertLessEqual(ix + iw, bx + bw)
+            overlaps_x = (ix < nx + nw) and (ix + iw > nx)
+            overlaps_y = (iy < ny + nh) and (iy + ih > ny)
+            self.assertFalse(overlaps_x and overlaps_y,
+                             f"item {item} overlaps notch_rect {d['notch_rect']}")
+
+        # Hit area covers the full bar including the notch segment; transparent outside is nil
+        self.assertTrue(d["hit_notch_center_non_nil"])
+        self.assertTrue(d["hit_left_wing_non_nil"])
+        self.assertTrue(d["hit_right_wing_non_nil"])
+        self.assertTrue(d["hit_outside_below_100_nil"])
+
+        # Dynamic NSScreen reading (not hardcoded)
+        sw = self.bar_swift()
+        self.assertIn("safeAreaInsets.top", sw)
+        self.assertIn("auxiliaryTopLeftArea", sw)
+        self.assertIn("auxiliaryTopRightArea", sw)
 
 
 if __name__ == "__main__":

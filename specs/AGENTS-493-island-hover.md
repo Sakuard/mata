@@ -4,7 +4,7 @@
 
 1. **展開條件嚴格收斂至可見 Island 幾何**：移除 `IslandTrackingHostView` 在 `NSTrackingArea` 中使用整個 `720×380` panel bounds 與 `.inVisibleRect` 的做法，改為動態追蹤「目前可見 island 形狀」的 `hitRect`（收起時為 compact bar 實際尺寸、展開後為含 Rex 外框的實際尺寸）；游標位於 bar 外透明區（例如距 bar 100pt）絕不觸發展開，離開可見區後仍維持 `240ms` grace timer 收合。
 2. **透明區點擊穿透到底下視窗**：`IslandTrackingHostView.hitTest(_:)` 在座標落於 `currentHitRect()` 之外時回傳 `nil`，並搭配 `NSPanel.ignoresMouseEvents` 隨游標是否位於可見 `hitRect` 內即時切換，確保透明區不攔截點擊與滑鼠事件，使用者可直接點擊底層視窗。
-3. **收起態（Dormant）顯示 Compact Usage %**：收起狀態不再僅顯示空白瀏海與呼吸細條，改為沿用原 menu bar `TitleRule(snap)` 同一份 snapshot 資料，橫向排列各 provider logo（`ToolGlyph`，沿用 `menubar/assets`）與對應 5h usage `%`（套用各 provider 配色，無 5h 則沿用 `%w` 規則），搭配狀態點與底緣呼吸虹彩細條；bar 寬度依 provider 數量動態調整（無資料時維持 `154×31pt`，3 個 provider 為 `234×31pt`），始終水平置中於頂部瀏海。
+3. **收起態（Dormant）顯示 Compact Usage %（含實體瀏海自適應分邊）**：收起狀態沿用原 menu bar `TitleRule(snap)` 同一份 snapshot 資料，顯示各 provider logo（`ToolGlyph`，沿用 `menubar/assets`）與對應 5h usage `%`（套用各 provider 配色）及狀態點；無瀏海螢幕置中排列（3 provider 為 `234×31pt`）；有實體瀏海螢幕（動態從 `NSScreen.auxiliaryTopLeftArea` / `auxiliaryTopRightArea` 與 `safeAreaInsets.top` 讀取寬高，絕不寫死）時，將資訊平均分置於瀏海兩側（例：左側狀態點＋cc、右側 cx＋gm），中間留出瀏海寬度、高度對齊瀏海高度、黑底與瀏海融為一體，hit 區涵蓋整條（含瀏海段）。
 4. **Proximity 光暈與展開解耦**：游標距離瀏海 `<155pt` 時仍可觸發 `proximityGlow`（`0.38`）作為視覺微光提示，但絕不觸發 `mouseEntered()` 或任何展開狀態轉換。
 
 ---
@@ -53,7 +53,13 @@
   GIVEN: 載入 `menubar/fixture-snapshot.json`（含 `cc 21%`、`cx 1%`、`gm 5%`）
   WHEN: 檢視收起態（`.dormant`）資料模型與預覽截圖 `island-dormant.png`
   THEN: 收起畫面包含三個 `%` 文字（`21%`、`1%`、`5%`）、對應 provider 顏色與 `ToolGlyph` logo
-  AND: 收起 bar 寬度依內容自適應（3 個 provider 大於 `154pt`）並水平置中於頂部瀏海
+  AND: 無瀏海螢幕時收起 bar 寬度依內容自適應（3 個 provider 大於 `154pt`）並水平置中於頂部
+
+- AGENTS-493-S5：有實體瀏海螢幕時收起資訊分置兩側、不與瀏海重疊
+  GIVEN: 螢幕具實體瀏海（由 `NSScreen` 動態取得 `auxiliaryTopLeftArea` / `auxiliaryTopRightArea` 寬度與 `safeAreaInsets.top` 高度，例如寬 `208pt`、高 `37.5pt`）且載入 `menubar/fixture-snapshot.json`
+  WHEN: 計算收起態 bar 幾何、hit 區與各 provider `%` 文字的 frame
+  THEN: 所有 `%` 文字的 frame 皆不與瀏海 rect 重疊（左側為狀態點＋`cc`，右側為 `cx`、`gm`）
+  AND: bar 高度對齊瀏海高度（`37.5pt`）、寬度涵蓋雙翼＋瀏海段，hit 區等於整條（含瀏海段）且透明區 `hitTest` 仍為 `nil`
 
 ---
 
