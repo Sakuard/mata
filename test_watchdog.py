@@ -1645,6 +1645,52 @@ for line in sys.stdin:
         self.assertEqual(bar_data["cx_reset_credits_count"], 2)
         self.assertEqual(bar_data["cx_reset_credits_expires_at"], "2026-12-31 23:59")
 
+    def test_AGENTS_567_coalesced_and_fragmented_stdout(self):
+        # Case 1: notification + id 2 reply arrive in a single write (no further stdout data)
+        fake_coalesced = self.make_fake_codex("fake_codex_coalesced.py", """
+import json, os, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        os.write(1, (json.dumps({"id": msg["id"], "result": {}}) + "\\n").encode())
+    elif m == "account/rateLimits/read":
+        notif = json.dumps({"method": "account/rateLimits/updated", "params": {}})
+        reply = json.dumps({"id": msg["id"], "result": {
+            "rateLimits": {
+                "planType": "pro",
+                "primary": {"usedPercent": 33, "windowDurationMins": 300, "resetsAt": 1798030000},
+                "secondary": {"usedPercent": 21, "windowDurationMins": 10080, "resetsAt": 1798500000},
+            }
+        }})
+        os.write(1, (notif + "\\n" + reply + "\\n").encode())
+""")
+        res1 = watchdog.query_codex_rate_limits(fake_coalesced, timeout=2.0)
+        self.assertEqual([(w[0], w[2]) for w in res1["windows"]], [(300, 33.0), (10080, 21.0)])
+
+        # Case 2: a single JSON response line split across two separate writes
+        fake_split = self.make_fake_codex("fake_codex_split.py", """
+import json, os, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        os.write(1, (json.dumps({"id": msg["id"], "result": {}}) + "\\n").encode())
+    elif m == "account/rateLimits/read":
+        raw = (json.dumps({"id": msg["id"], "result": {
+            "rateLimits": {
+                "planType": "pro",
+                "primary": {"usedPercent": 44, "windowDurationMins": 300, "resetsAt": 1798030000},
+            }
+        }}) + "\\n").encode()
+        mid = len(raw) // 2
+        os.write(1, raw[:mid])
+        time.sleep(0.05)
+        os.write(1, raw[mid:])
+""")
+        res2 = watchdog.query_codex_rate_limits(fake_split, timeout=2.0)
+        self.assertEqual([(w[0], w[2]) for w in res2["windows"]], [(300, 44.0)])
+
 
 if __name__ == "__main__":
     unittest.main()

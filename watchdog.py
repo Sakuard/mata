@@ -500,33 +500,40 @@ def query_codex_rate_limits(codex_bin, timeout=CX_POLL_TIMEOUT):
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-        text=True,
-        bufsize=1,
+        bufsize=0,
         start_new_session=True,
     )
     deadline = time.monotonic() + float(timeout)
+    buf = b""
 
     def send(obj):
-        proc.stdin.write(json.dumps(obj) + "\n")
+        proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
         proc.stdin.flush()
 
     def wait_id(req_id):
+        nonlocal buf
+        fd = proc.stdout.fileno()
         while True:
+            while b"\n" in buf:
+                raw, buf = buf.split(b"\n", 1)
+                if not raw.strip():
+                    continue
+                try:
+                    msg = json.loads(raw.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if isinstance(msg, dict) and msg.get("id") == req_id:
+                    return msg
             rem = deadline - time.monotonic()
             if rem <= 0:
                 raise TimeoutError("timeout after %gs" % timeout)
-            ready, _, _ = select.select([proc.stdout], [], [], min(0.25, rem))
+            ready, _, _ = select.select([fd], [], [], min(0.25, rem))
             if not ready:
                 continue
-            line = proc.stdout.readline()
-            if not line:
+            chunk = os.read(fd, 4096)
+            if not chunk:
                 raise RuntimeError("codex app-server exited before replying")
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(msg, dict) and msg.get("id") == req_id:
-                return msg
+            buf += chunk
 
     try:
         send({"id": 1, "method": "initialize",
