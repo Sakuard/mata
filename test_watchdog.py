@@ -1152,6 +1152,43 @@ class BDD(Base):
         self.assertIn("override func hitTest(", sw)
         self.assertIn("ignoresMouseEvents", sw)
 
+    def test_AGENTS_570_S01_top_edge_stays_expanded_no_flicker(self):
+        d = self.bar_self_test("island_hover")
+        self.assertEqual(d["s01_state_after_top_edge"], "expanded")
+        self.assertEqual(d["s01_enter_count"], 1)
+        self.assertEqual(d["s01_exit_count"], 0)
+        self.assertTrue(d["s01_hit_below_top_non_nil"])
+        self.assertTrue(d["s01_hit_top_edge_non_nil"])
+        self.assertTrue(d["s01_hit_above_top_non_nil"])
+
+    def test_AGENTS_570_S02_dormant_enters_once_at_top_edge(self):
+        d = self.bar_self_test("island_hover")
+        self.assertEqual(d["s02_state_immediately_at_top"], "expanded")
+        self.assertEqual(d["s02_state_enter_top_edge"], "expanded")
+        self.assertEqual(d["s02_enter_count"], 1)
+        self.assertEqual(d["s02_exit_count"], 0)
+        self.assertTrue(d["s02_dormant_hit_below_top_non_nil"])
+        self.assertTrue(d["s02_dormant_hit_top_edge_non_nil"])
+        self.assertTrue(d["s02_dormant_hit_above_top_non_nil"])
+        self.assertEqual(d["s02_above_state"], "expanded")
+        self.assertEqual(d["s02_above_enter_count"], 1)
+        self.assertEqual(d["s02_above_exit_count"], 0)
+        self.assertTrue(d["upper_single_screen_inside"])
+        self.assertTrue(d["upper_multi_edge_inside"])
+        self.assertFalse(d["upper_multi_above_inside"])
+
+    def test_AGENTS_570_S03_leaving_left_right_bottom_retracts_and_click_through(self):
+        d = self.bar_self_test("island_hover")
+        self.assertEqual(d["s03_leave_left_state"], "dormant")
+        self.assertTrue(d["s03_leave_left_hit_nil"])
+        self.assertEqual(d["s03_leave_left_exit_count"], 1)
+        self.assertEqual(d["s03_leave_right_state"], "dormant")
+        self.assertTrue(d["s03_leave_right_hit_nil"])
+        self.assertEqual(d["s03_leave_right_exit_count"], 1)
+        self.assertEqual(d["s03_leave_bottom_state"], "dormant")
+        self.assertTrue(d["s03_leave_bottom_hit_nil"])
+        self.assertEqual(d["s03_leave_bottom_exit_count"], 1)
+
     def test_AGENTS_493_S4_dormant_compact_usage_percent(self):
         d = self.bar_self_test("island_hover")
         parts = d["dormant_parts"]
