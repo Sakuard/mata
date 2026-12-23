@@ -1330,6 +1330,367 @@ class BDD(Base):
             self.assertTrue(os.path.exists(p), f"missing {name}")
             self.assertGreater(os.path.getsize(p), 1000, f"empty {name}")
 
+    # ------------------------------------------------ Codex live quota (AGENTS-567)
+    def make_fake_codex(self, name, body):
+        p = os.path.join(self.d, name)
+        self.write(p, "#!%s\n%s\n" % (sys.executable, body))
+        os.chmod(p, 0o755)
+        return p
+
+    def test_AGENTS_567_S01_live_quota_other_machine(self):
+        # GIVEN: local codex session stopped at 2026-12-23 16:54 +08:00 (5h=20%, week=19%)
+        now = datetime(2026, 12, 23, 20, 25, tzinfo=watchdog.TZ).timestamp()
+        r5 = int(now) + 3600
+        rw = int(now) + 86400 * 5
+        old_ts_iso = "2026-12-23T08:54:00.000Z"  # 16:54 +08:00
+        rl_old = {
+            "primary": {"used_percent": 20, "window_minutes": 300, "resets_at": r5},
+            "secondary": {"used_percent": 19, "window_minutes": 10080, "resets_at": rw},
+            "plan_type": "pro",
+        }
+        self.write(os.path.join(self.cx, "old.jsonl"),
+                   cx_meta("xold", "/w", old_ts_iso, provider="openai")
+                   + cx_turn(ts=old_ts_iso)
+                   + cx_tc(1000, ts=old_ts_iso, rl=rl_old))
+        conn = self.collect()
+
+        # Fake codex returns account-wide live quota with +-1s resetsAt drift + accountId
+        fake = self.make_fake_codex("fake_codex_ok.py", f"""
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({{"id": msg["id"], "result": {{"userAgent": "fake"}}}}), flush=True)
+    elif m == "account/rateLimits/read":
+        print(json.dumps({{"id": msg["id"], "result": {{
+            "accountId": "acct_secret_12345",
+            "rateLimits": {{
+                "planType": "pro",
+                "primary": {{"usedPercent": 25, "windowDurationMins": 300, "resetsAt": {r5 + 1}}},
+                "secondary": {{"usedPercent": 20, "windowDurationMins": 10080, "resetsAt": {rw - 1}}},
+            }},
+            "rateLimitResetCredits": None,
+        }}}}), flush=True)
+""")
+        # WHEN: scheduled live query succeeds
+        ok = watchdog.poll_cx_quota(conn, codex_bin=fake, now=now, timeout=5)
+        self.assertTrue(ok)
+
+        # THEN: mata shows current 5h (25%) and week (20%) usage, merged +-1s window, and data time
+        snap = watchdog.snapshot(conn, {}, now=now)
+        cx = [a for a in snap["agents"] if a["agent"] == "cx"][0]
+        by_min = {w["window_minutes"]: w for w in cx["windows"]}
+        self.assertEqual(by_min[300]["used_percent"], 25.0)
+        self.assertEqual(by_min[10080]["used_percent"], 20.0)
+        # +-1s resets_at drift must NOT create a new window: history has both old and new points
+        self.assertEqual([h[1] for h in by_min[300]["history"]], [20.0, 25.0])
+        self.assertEqual([h[1] for h in by_min[10080]["history"]], [19.0, 20.0])
+        self.assertEqual(cx["quota_updated_at"], "2026-12-23 20:25")
+        self.assertEqual(by_min[300]["snapshot_at"], "2026-12-23 20:25")
+
+        txt = watchdog.frame_text(watchdog.top_frame(snap, "7d", 160, 45))
+        self.assertIn("25.0%", txt)
+        self.assertIn("20.0%", txt)
+        self.assertIn("2026-12-23 20:25", txt)
+
+        # accountId must never be persisted in DB or snapshot JSON
+        self.assertNotIn("acct_secret_12345", json.dumps(snap))
+        dump = "\n".join(conn.iterdump())
+        self.assertNotIn("acct_secret_12345", dump)
+
+    def test_AGENTS_567_S01_rate_limit_5min_multiprocess_and_nonblocking(self):
+        counter = os.path.join(self.d, "calls.txt")
+        fake = self.make_fake_codex("fake_codex_cnt.py", f"""
+import json, sys, time
+with open({counter!r}, "a") as f:
+    f.write("1\\n")
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({{"id": msg["id"], "result": {{}}}}), flush=True)
+    elif m == "account/rateLimits/read":
+        print(json.dumps({{"id": msg["id"], "result": {{
+            "rateLimits": {{
+                "planType": "pro",
+                "primary": {{"usedPercent": 30, "windowDurationMins": 300, "resetsAt": 1798020000}},
+                "secondary": {{"usedPercent": 22, "windowDurationMins": 10080, "resetsAt": 1798500000}},
+            }}
+        }}}}), flush=True)
+""")
+        conn = watchdog.connect(self.db)
+        t0 = 1798000000.0
+        self.assertTrue(watchdog.poll_cx_quota(conn, codex_bin=fake, now=t0, timeout=5))
+        # Within 5 minutes (299s): skipped
+        self.assertFalse(watchdog.poll_cx_quota(conn, codex_bin=fake, now=t0 + 299, timeout=5))
+        self.assertEqual(len(open(counter).read().splitlines()), 1)
+        # After 5 minutes (301s): runs again
+        self.assertTrue(watchdog.poll_cx_quota(conn, codex_bin=fake, now=t0 + 301, timeout=5))
+        self.assertEqual(len(open(counter).read().splitlines()), 2)
+
+        # Multi-process race: two processes trying at the same timestamp only run once
+        t1 = t0 + 700
+        env = dict(os.environ, WATCHDOG_CODEX_BIN=fake)
+        p1 = subprocess.Popen([sys.executable, watchdog.__file__, "--db", self.db,
+                               "poll-cx", "--now", str(t1)], env=env,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p2 = subprocess.Popen([sys.executable, watchdog.__file__, "--db", self.db,
+                               "poll-cx", "--now", str(t1)], env=env,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p1.wait(timeout=10)
+        p2.wait(timeout=10)
+        self.assertEqual(len(open(counter).read().splitlines()), 3)
+
+        # Non-blocking async trigger: even if codex sleeps 2s, trigger returns in <0.5s
+        slow = self.make_fake_codex("fake_codex_slow.py", """
+import json, sys, time
+time.sleep(2.0)
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"id": msg["id"], "result": {}}), flush=True)
+    elif msg.get("method") == "account/rateLimits/read":
+        print(json.dumps({"id": msg["id"], "result": {"rateLimits": {}}}), flush=True)
+""")
+        t_start = watchdog.time.time()
+        with mock.patch.dict(os.environ, {"WATCHDOG_CODEX_BIN": slow}):
+            watchdog.trigger_cx_poll_async(self.db, now=t1 + 400)
+        elapsed = watchdog.time.time() - t_start
+        self.assertLess(elapsed, 0.5)
+
+    def test_AGENTS_567_S02_failure_fallback_and_timestamp(self):
+        # GIVEN: last known local session data at 16:54 +08:00 + cc usage
+        now = datetime(2026, 12, 23, 20, 25, tzinfo=watchdog.TZ).timestamp()
+        r5 = int(now) + 3600
+        rw = int(now) + 86400 * 5
+        old_ts_iso = "2026-12-23T08:54:00.000Z"  # 16:54 +08:00
+        rl_old = {
+            "primary": {"used_percent": 20, "window_minutes": 300, "resets_at": r5},
+            "secondary": {"used_percent": 19, "window_minutes": 10080, "resets_at": rw},
+            "plan_type": "pro",
+        }
+        self.write(os.path.join(self.cx, "old.jsonl"),
+                   cx_meta("xold", "/w", old_ts_iso, provider="openai")
+                   + cx_turn(ts=old_ts_iso)
+                   + cx_tc(500, ts=old_ts_iso, rl=rl_old))
+        self.write(os.path.join(self.cc, "a.jsonl"), cc_line("m1", "r1", 42, ts=old_ts_iso))
+        conn = self.collect()
+
+        # Case 1: codex not logged in (RPC error)
+        fake_auth = self.make_fake_codex("fake_codex_auth.py", """
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"id": msg["id"], "result": {}}), flush=True)
+    elif msg.get("method") == "account/rateLimits/read":
+        print(json.dumps({"id": msg["id"], "error": {"code": -32000, "message": "not logged in\\ntoken=sk-secret"}}), flush=True)
+""")
+        # Case 2: timeout
+        fake_hang = self.make_fake_codex("fake_codex_hang.py", "import time; time.sleep(30)")
+        # Case 3: unexpected format
+        fake_bad = self.make_fake_codex("fake_codex_bad.py", """
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"id": msg["id"], "result": {}}), flush=True)
+    elif msg.get("method") == "account/rateLimits/read":
+        print(json.dumps({"id": msg["id"], "result": {"unexpected": 123}}), flush=True)
+""")
+
+        for idx, (bin_path, tout) in enumerate((
+            (fake_auth, 5),
+            (fake_hang, 0.3),
+            (fake_bad, 5),
+            (os.path.join(self.d, "nonexistent-codex"), 5),
+        )):
+            err_buf = io.StringIO()
+            with mock.patch.object(sys, "stderr", err_buf):
+                ok = watchdog.poll_cx_quota(conn, codex_bin=bin_path, now=now + idx * 400,
+                                            timeout=tout, force=True)
+            self.assertFalse(ok)
+            row = conn.execute("SELECT last_error FROM cx_poll_state WHERE agent='cx'").fetchone()
+            self.assertIsNotNone(row)
+            self.assertTrue(row[0])
+            self.assertNotIn("\n", row[0])
+            self.assertNotIn("sk-secret", row[0])
+            self.assertNotIn("auth.json", row[0])
+            # One-line failure log on stderr without sensitive data
+            err_lines = [l for l in err_buf.getvalue().splitlines() if l.strip()]
+            self.assertEqual(len(err_lines), 1)
+            self.assertNotIn("sk-secret", err_lines[0])
+
+        # THEN: fallback to last known data (20%, 19%) with its timestamp (16:54), other features intact
+        snap = watchdog.snapshot(conn, {}, now=now)
+        cx = [a for a in snap["agents"] if a["agent"] == "cx"][0]
+        by_min = {w["window_minutes"]: w for w in cx["windows"]}
+        self.assertEqual(by_min[300]["used_percent"], 20.0)
+        self.assertEqual(by_min[10080]["used_percent"], 19.0)
+        self.assertEqual(cx["quota_updated_at"], "2026-12-23 16:54")
+        txt = watchdog.frame_text(watchdog.top_frame(snap, "7d", 160, 45))
+        self.assertIn("2026-12-23 16:54", txt)
+        # Other mata features (cc usage) unaffected
+        self.assertTrue(any(m["agent"] == "cc" for m in snap["models_7d"]))
+
+        # Menu bar (WatchdogBar) shows fallback data timestamp
+        snap_file = os.path.join(self.d, "snap_s02.json")
+        self.write(snap_file, json.dumps(snap))
+        r = subprocess.run([self.bar_bin(), "--self-test", "codex_quota", "--fixture", snap_file],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["cx_updated_at"], "2026-12-23 16:54")
+
+        # Common install path lookup when PATH is empty
+        fake_common = self.make_fake_codex("common_codex", "pass")
+        with mock.patch.dict(os.environ, {"PATH": ""}, clear=False), \
+             mock.patch.object(watchdog, "CODEX_COMMON_PATHS", (fake_common,)):
+            self.assertEqual(watchdog.find_codex_bin(), fake_common)
+
+    def test_AGENTS_567_S03_no_leftover_process(self):
+        pid_ok = os.path.join(self.d, "ok.pid")
+        fake_ok = self.make_fake_codex("fake_codex_pid_ok.py", f"""
+import json, os, sys
+with open({pid_ok!r}, "w") as f:
+    f.write(str(os.getpid()))
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({{"id": msg["id"], "result": {{}}}}), flush=True)
+    elif msg.get("method") == "account/rateLimits/read":
+        print(json.dumps({{"id": msg["id"], "result": {{
+            "rateLimits": {{
+                "planType": "pro",
+                "primary": {{"usedPercent": 10, "windowDurationMins": 300, "resetsAt": 1798020000}},
+            }}
+        }}}}), flush=True)
+""")
+        pid_to = os.path.join(self.d, "to.pid")
+        fake_to = os.path.join(self.d, "fake_codex_pid_to.sh")
+        self.write(fake_to, "#!/bin/sh\necho $$ > %r\nexec sleep 60\n" % pid_to)
+        os.chmod(fake_to, 0o755)
+        conn = watchdog.connect(self.db)
+        self.assertTrue(watchdog.poll_cx_quota(conn, codex_bin=fake_ok, now=1798000000.0, timeout=5, force=True))
+        with open(pid_ok) as f:
+            p1 = int(f.read().strip())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(p1, 0)
+
+        self.assertFalse(watchdog.poll_cx_quota(conn, codex_bin=fake_to, now=1798000500.0, timeout=0.5, force=True))
+        with open(pid_to) as f:
+            p2 = int(f.read().strip())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(p2, 0)
+
+    def test_AGENTS_567_S04_free_reset_credits_and_no_consume(self):
+        methods_log = os.path.join(self.d, "methods.log")
+        expires_epoch = int(datetime(2026, 12, 31, 23, 59, tzinfo=watchdog.TZ).timestamp())
+        fake = self.make_fake_codex("fake_codex_credits.py", f"""
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    with open({methods_log!r}, "a") as f:
+        f.write(str(m) + "\\n")
+    if m == "initialize":
+        print(json.dumps({{"id": msg["id"], "result": {{}}}}), flush=True)
+    elif m == "account/rateLimits/read":
+        print(json.dumps({{"id": msg["id"], "result": {{
+            "accountId": "acct_secret_999",
+            "rateLimits": {{
+                "planType": "pro",
+                "primary": {{"usedPercent": 80, "windowDurationMins": 300, "resetsAt": 1798020000}},
+                "secondary": {{"usedPercent": 45, "windowDurationMins": 10080, "resetsAt": 1798500000}},
+            }},
+            "rateLimitResetCredits": {{
+                "availableCount": 2,
+                "credits": [
+                    {{"id": "cred_secret_999", "status": "available", "grantedAt": 1797000000,
+                      "expiresAt": {expires_epoch}, "resetType": "codexRateLimits"}}
+                ]
+            }}
+        }}}}), flush=True)
+""")
+        conn = watchdog.connect(self.db)
+        now = datetime(2026, 12, 23, 20, 25, tzinfo=watchdog.TZ).timestamp()
+        self.assertTrue(watchdog.poll_cx_quota(conn, codex_bin=fake, now=now, timeout=5, force=True))
+
+        # THEN: snapshot and terminal show available count + expiry time
+        snap = watchdog.snapshot(conn, {}, now=now)
+        cx = [a for a in snap["agents"] if a["agent"] == "cx"][0]
+        self.assertEqual(cx["reset_credits"]["available_count"], 2)
+        self.assertEqual(cx["reset_credits"]["expires_at"], "2026-12-31 23:59")
+        self.assertEqual(cx["reset_credits"]["expires_at_epoch"], expires_epoch)
+
+        txt = watchdog.frame_text(watchdog.top_frame(snap, "7d", 160, 45))
+        self.assertIn("2", txt)
+        self.assertIn("2026-12-31 23:59", txt)
+
+        # AND: credit id and accountId never stored; consume method never called
+        self.assertNotIn("cred_secret_999", json.dumps(snap))
+        self.assertNotIn("cred_secret_999", "\n".join(conn.iterdump()))
+        methods = open(methods_log).read().splitlines()
+        self.assertEqual(methods, ["initialize", "initialized", "account/rateLimits/read"])
+        self.assertFalse(any("consume" in m.lower() for m in methods))
+
+        # Menu bar (WatchdogBar) decodes quota_updated_at & reset_credits
+        snap_file = os.path.join(self.d, "snap_567.json")
+        self.write(snap_file, json.dumps(snap))
+        r = subprocess.run([self.bar_bin(), "--self-test", "codex_quota", "--fixture", snap_file],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, f"--self-test codex_quota failed:\n{r.stdout}\n{r.stderr}")
+        bar_data = json.loads(r.stdout)
+        self.assertEqual(bar_data["cx_updated_at"], "2026-12-23 20:25")
+        self.assertEqual(bar_data["cx_reset_credits_count"], 2)
+        self.assertEqual(bar_data["cx_reset_credits_expires_at"], "2026-12-31 23:59")
+
+    def test_AGENTS_567_coalesced_and_fragmented_stdout(self):
+        # Case 1: notification + id 2 reply arrive in a single write (no further stdout data)
+        fake_coalesced = self.make_fake_codex("fake_codex_coalesced.py", """
+import json, os, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        os.write(1, (json.dumps({"id": msg["id"], "result": {}}) + "\\n").encode())
+    elif m == "account/rateLimits/read":
+        notif = json.dumps({"method": "account/rateLimits/updated", "params": {}})
+        reply = json.dumps({"id": msg["id"], "result": {
+            "rateLimits": {
+                "planType": "pro",
+                "primary": {"usedPercent": 33, "windowDurationMins": 300, "resetsAt": 1798030000},
+                "secondary": {"usedPercent": 21, "windowDurationMins": 10080, "resetsAt": 1798500000},
+            }
+        }})
+        os.write(1, (notif + "\\n" + reply + "\\n").encode())
+""")
+        res1 = watchdog.query_codex_rate_limits(fake_coalesced, timeout=2.0)
+        self.assertEqual([(w[0], w[2]) for w in res1["windows"]], [(300, 33.0), (10080, 21.0)])
+
+        # Case 2: a single JSON response line split across two separate writes
+        fake_split = self.make_fake_codex("fake_codex_split.py", """
+import json, os, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        os.write(1, (json.dumps({"id": msg["id"], "result": {}}) + "\\n").encode())
+    elif m == "account/rateLimits/read":
+        raw = (json.dumps({"id": msg["id"], "result": {
+            "rateLimits": {
+                "planType": "pro",
+                "primary": {"usedPercent": 44, "windowDurationMins": 300, "resetsAt": 1798030000},
+            }
+        }}) + "\\n").encode()
+        mid = len(raw) // 2
+        os.write(1, raw[:mid])
+        time.sleep(0.05)
+        os.write(1, raw[mid:])
+""")
+        res2 = watchdog.query_codex_rate_limits(fake_split, timeout=2.0)
+        self.assertEqual([(w[0], w[2]) for w in res2["windows"]], [(300, 44.0)])
+
 
 if __name__ == "__main__":
     unittest.main()

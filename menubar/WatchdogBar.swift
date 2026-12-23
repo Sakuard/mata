@@ -19,11 +19,23 @@ struct QWindow: Decodable, Sendable {
     let resets_at: String
     let resets_at_epoch: Double?
     let resets_in_minutes: Int?
+    let snapshot_at: String?
     let est_full_usd: Double?
     let history: [[Double]]?
 }
+struct ResetCredits: Decodable, Sendable {
+    let available_count: Int
+    let expires_at: String?
+    let expires_at_epoch: Int?
+}
 struct Display: Decodable, Sendable { let name: String; let short: String; let tag: String }
-struct Agent: Decodable, Sendable { let agent: String; let display: Display?; let windows: [QWindow] }
+struct Agent: Decodable, Sendable {
+    let agent: String
+    let display: Display?
+    let windows: [QWindow]
+    let quota_updated_at: String?
+    let reset_credits: ResetCredits?
+}
 struct ModelRow: Decodable, Sendable {
     let agent: String; let model: String; let tokens: Int; let usd: Double?; let provider: String?
 }
@@ -176,6 +188,13 @@ func shortStamp(_ stamp: String?) -> String {
     guard let s = stamp, !s.isEmpty else { return "—" }
     let parts = s.split(separator: " ")
     if parts.count >= 2 { return String(parts[1]) }
+    return s
+}
+func shortDataStamp(_ stamp: String?) -> String? {
+    guard let s = stamp, !s.isEmpty, s != "-" else { return nil }
+    if s.count >= 16, s.dropFirst(4).first == "-" {
+        return String(s.dropFirst(5))  // "2026-12-23 16:54" -> "12-23 16:54"
+    }
     return s
 }
 
@@ -532,6 +551,8 @@ struct GaugeMetrics {
     let outerReset: Int?
     let innerEstUsd: Double?
     let outerEstUsd: Double?
+    let updatedAt: String?
+    let resetCredits: ResetCredits?
     let innerColor: Color
     let outerColor: Color
     let innerHex: String
@@ -549,6 +570,8 @@ struct GaugeMetrics {
         outerReset = w7?.resets_in_minutes
         innerEstUsd = w5?.est_full_usd
         outerEstUsd = w7?.est_full_usd
+        updatedAt = a.quota_updated_at ?? ws.compactMap(\.snapshot_at).filter { $0 != "-" }.max()
+        resetCredits = a.reset_credits
         switch a.agent {
         case "cc":
             innerColor = Palette.coral; outerColor = Palette.amber
@@ -1760,9 +1783,18 @@ struct DynamicIslandView: View {
                             Text(m.title)
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(Palette.textPrimary)
+                            Spacer()
+                            if let ts = shortDataStamp(m.updatedAt) {
+                                Text(ts)
+                                    .font(.system(size: 10, design: .monospaced).monospacedDigit())
+                                    .foregroundStyle(Palette.textMuted)
+                            }
                         }
                         heroMetricRow(label: "5h", pct: m.inner5h, reset: m.innerReset, est: m.innerEstUsd, color: m.innerColor, fillP: fillP)
                         heroMetricRow(label: "7d", pct: m.outer7d, reset: m.outerReset, est: m.outerEstUsd, color: m.outerColor, fillP: fillP)
+                        if let rc = m.resetCredits, rc.available_count > 0 {
+                            resetCreditsLabel(rc)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -1774,19 +1806,28 @@ struct DynamicIslandView: View {
                 ForEach(agents, id: \.agent) { a in
                     let m = GaugeMetrics(a)
                     RecessedGlassPane {
-                        VStack(spacing: 8) {
+                        VStack(spacing: 6) {
                             HStack(spacing: 6) {
                                 ToolGlyph(agent: m.agent, size: 14)
                                 Text(m.title)
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundStyle(Palette.textPrimary)
                                     .lineLimit(1)
-                                Spacer(minLength: 0)
+                                Spacer(minLength: 2)
+                                if let ts = shortDataStamp(m.updatedAt) {
+                                    Text(ts)
+                                        .font(.system(size: 9, design: .monospaced).monospacedDigit())
+                                        .foregroundStyle(Palette.textMuted)
+                                        .lineLimit(1)
+                                }
                             }
-                            ConcentricQuotaGauge(metrics: m, size: 84, fillProgress: fillP)
+                            ConcentricQuotaGauge(metrics: m, size: 80, fillProgress: fillP)
                             VStack(spacing: 3) {
                                 compactStatRow(label: "5h", pct: m.inner5h, reset: m.innerReset, color: m.innerColor)
                                 compactStatRow(label: "7d", pct: m.outer7d, reset: m.outerReset, color: m.outerColor)
+                                if let rc = m.resetCredits, rc.available_count > 0 {
+                                    resetCreditsLabel(rc)
+                                }
                             }
                         }
                     }
@@ -1834,6 +1875,15 @@ struct DynamicIslandView: View {
         }
     }
 
+    private func resetCreditsLabel(_ rc: ResetCredits) -> some View {
+        let exp = shortDataStamp(rc.expires_at).map { " · exp \($0)" } ?? ""
+        return Text("↻ \(rc.available_count) reset\(exp)")
+            .font(.system(size: 9.5, weight: .medium, design: .monospaced).monospacedDigit())
+            .foregroundStyle(Palette.teal)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     // MARK: Cockpit Split Body (Left 1.28fr provider bars | Right 1fr scrollable Tickets)
     private func cockpitSplitBody(agents: [Agent], spend: FilteredSpend, fillP: CGFloat) -> some View {
         let listH: CGFloat = agents.count >= 3 ? 168 : (agents.count == 2 ? 138 : 118)
@@ -1851,6 +1901,11 @@ struct DynamicIslandView: View {
                                     Text(m.title)
                                         .font(.system(size: 12, weight: .semibold))
                                         .foregroundStyle(Palette.textPrimary)
+                                    if let ts = shortDataStamp(m.updatedAt) {
+                                        Text(ts)
+                                            .font(.system(size: 9.5, design: .monospaced).monospacedDigit())
+                                            .foregroundStyle(Palette.textMuted)
+                                    }
                                     Spacer()
                                     Text("5h \(Int(m.inner5h.rounded()))%")
                                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced).monospacedDigit())
@@ -1862,6 +1917,9 @@ struct DynamicIslandView: View {
                                 HStack(spacing: 6) {
                                     SmoothBar(pct: m.inner5h, color: m.innerColor, fillProgress: fillP, height: 4)
                                     SmoothBar(pct: m.outer7d, color: m.outerColor, fillProgress: fillP, height: 4)
+                                }
+                                if let rc = m.resetCredits, rc.available_count > 0 {
+                                    resetCreditsLabel(rc)
                                 }
                             }
                         }
@@ -2168,6 +2226,15 @@ struct QuotaCard: View {
                         Text(hoursText(w.resets_in_minutes)).fontWeight(.semibold) }
                     HStack { Text("Est. Full").foregroundStyle(.secondary); Spacer()
                         Text(w.est_full_usd.map { String(format: "$%.2f", $0) } ?? "-").fontWeight(.semibold) }
+                    if let ts = shortDataStamp(w.snapshot_at ?? agent.quota_updated_at) {
+                        HStack { Text("As of").foregroundStyle(.secondary); Spacer()
+                            Text(ts).foregroundStyle(Palette.textSecondary) }
+                    }
+                    if let rc = agent.reset_credits, rc.available_count > 0 {
+                        let exp = shortDataStamp(rc.expires_at).map { " (\($0))" } ?? ""
+                        HStack { Text("Free reset").foregroundStyle(.secondary); Spacer()
+                            Text("\(rc.available_count)\(exp)").foregroundStyle(Palette.teal).fontWeight(.semibold) }
+                    }
                     Sparkline(points: w.history ?? [], color: c).frame(height: 28)
                 }.font(.system(size: 12).monospacedDigit())
             }
@@ -2722,6 +2789,17 @@ func runSelfTest(suite: String, fixture: String?) -> Int32 {
             "sliver_max_opacity": maxSt.opacity,
             "sliver_non_dormant_opacity": nonDormSt.opacity,
             "sliver_fade_out_s": IslandGeometry.sliverFadeOutSeconds,
+        ]
+        return printJSON(out)
+
+    case "codex_quota":
+        guard let snap = loadSnap(),
+              let cx = snap.agents.first(where: { $0.agent == "cx" }) else { return 1 }
+        let m = GaugeMetrics(cx)
+        let out: [String: Any] = [
+            "cx_updated_at": m.updatedAt as Any,
+            "cx_reset_credits_count": m.resetCredits?.available_count as Any,
+            "cx_reset_credits_expires_at": m.resetCredits?.expires_at as Any,
         ]
         return printJSON(out)
 
