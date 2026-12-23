@@ -8,6 +8,9 @@ import glob
 import json
 import os
 import re
+import select
+import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -27,6 +30,17 @@ GM_ROOT = os.path.join(HOME, ".gemini", "antigravity-cli")
 TZ = ZoneInfo("Asia/Taipei")
 TYPES = ("input", "cache_write_5m", "cache_write_1h", "cache_read", "output")
 CC_WINDOWS = {"five_hour": 300, "seven_day": 10080}
+CX_POLL_INTERVAL = 300
+CX_POLL_TIMEOUT = 15
+RESETS_AT_TOLERANCE = 5
+CODEX_COMMON_PATHS = (
+    "/opt/homebrew/bin/codex",
+    "/usr/local/bin/codex",
+    os.path.join(HOME, ".local", "bin", "codex"),
+    os.path.join(HOME, ".npm-global", "bin", "codex"),
+    os.path.join(HOME, ".cargo", "bin", "codex"),
+    "/usr/bin/codex",
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, offset INTEGER, size INTEGER);
@@ -49,6 +63,9 @@ CREATE TABLE IF NOT EXISTS titles(agent TEXT, session_id TEXT, title TEXT, prio 
   PRIMARY KEY(agent, session_id));
 CREATE TABLE IF NOT EXISTS dispatch(id INTEGER PRIMARY KEY AUTOINCREMENT, ticket TEXT,
   agent TEXT, model TEXT, label TEXT, cwd TEXT, started_at REAL);
+CREATE TABLE IF NOT EXISTS cx_poll_state(agent TEXT PRIMARY KEY, last_attempt_at REAL,
+  last_success_at REAL, in_progress_until REAL, last_error TEXT,
+  reset_credits_count INTEGER, reset_credits_expires_at INTEGER);
 """
 
 
@@ -69,7 +86,7 @@ def migrate(conn):
 def connect(path):
     d = os.path.dirname(os.path.abspath(path))
     os.makedirs(d, exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(path, timeout=5.0)
     conn.executescript(SCHEMA)
     migrate(conn)
     return conn
@@ -307,8 +324,10 @@ def ingest_cx(conn, path):
             for which in ("primary", "secondary"):
                 w = rl.get(which)
                 if isinstance(w, dict) and w.get("used_percent") is not None:
+                    wmin = w.get("window_minutes")
+                    resets = _canonical_resets_at(conn, "cx", wmin, w.get("resets_at"))
                     conn.execute("INSERT OR IGNORE INTO quota(agent, ts, window_minutes, resets_at, used_percent, plan_type) VALUES(?,?,?,?,?,?)",
-                                 ("cx", ts, w.get("window_minutes"), w.get("resets_at"),
+                                 ("cx", ts, wmin, resets,
                                   float(w["used_percent"]), rl.get("plan_type")))
             tot = (p.get("info") or {}).get("total_token_usage")
             if not isinstance(tot, dict):
@@ -368,6 +387,307 @@ def backfill_cx(conn):
                         effort = p.get("effort") or effort
     conn.execute("UPDATE usage SET provider=COALESCE(provider,'unknown'), "
                  "effort=COALESCE(effort,'unknown') WHERE agent='cx'")
+
+
+# ---------------------------------------------------------------- cx live quota (codex app-server)
+
+_SECRET_RE = re.compile(
+    r"(?i)(sk-[A-Za-z0-9_-]+|bearer\s+\S+|token\s*=\s*\S+|acct_[A-Za-z0-9_-]+|"
+    r"cred_[A-Za-z0-9_-]+|auth\.json)"
+)
+
+
+def _sanitize_error(msg):
+    s = " ".join(str(msg or "unknown error").splitlines()).strip()
+    s = _SECRET_RE.sub("[redacted]", s)
+    return s[:160] or "unknown error"
+
+
+def _canonical_resets_at(conn, agent, wmin, resets_at):
+    """Snap resets_at to an existing nearby value (<= RESETS_AT_TOLERANCE s) for the same window."""
+    if resets_at is None:
+        return None
+    resets_at = int(resets_at)
+    row = conn.execute(
+        "SELECT resets_at FROM quota WHERE agent=? AND window_minutes IS ? AND bucket IS NULL "
+        "AND resets_at BETWEEN ? AND ? ORDER BY ts DESC LIMIT 1",
+        (agent, wmin, resets_at - RESETS_AT_TOLERANCE, resets_at + RESETS_AT_TOLERANCE),
+    ).fetchone()
+    return int(row[0]) if row and row[0] is not None else resets_at
+
+
+def _cluster_resets(rows):
+    """Group [(ts, resets_at, used_percent)] (ordered by ts) into window instances,
+    merging resets_at values within RESETS_AT_TOLERANCE seconds."""
+    clusters = []
+    for ts, res, used in rows:
+        hit = None
+        for c in reversed(clusters):
+            if res is None and c["resets_at"] is None:
+                hit = c
+                break
+            if res is not None and c["resets_at"] is not None \
+                    and abs(int(res) - int(c["resets_at"])) <= RESETS_AT_TOLERANCE:
+                hit = c
+                break
+        if hit is None:
+            clusters.append({"resets_at": res, "points": [(ts, used)]})
+        else:
+            hit["resets_at"] = res
+            hit["points"].append((ts, used))
+    return clusters
+
+
+def find_codex_bin(explicit=None):
+    """Find codex executable via explicit path, WATCHDOG_CODEX_BIN, PATH, or common install paths."""
+    if explicit is not None:
+        return explicit if os.path.isfile(explicit) and os.access(explicit, os.X_OK) else None
+    env_bin = os.environ.get("WATCHDOG_CODEX_BIN")
+    if env_bin:
+        return env_bin if os.path.isfile(env_bin) and os.access(env_bin, os.X_OK) else None
+    found = shutil.which("codex")
+    if found:
+        return found
+    for p in CODEX_COMMON_PATHS:
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def _terminate_proc(proc):
+    """Ensure spawned codex app-server and its process group are terminated and reaped."""
+    if proc is None:
+        return
+    try:
+        if proc.stdin and not proc.stdin.closed:
+            proc.stdin.close()
+    except OSError:
+        pass
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+    try:
+        if proc.stdout and not proc.stdout.closed:
+            proc.stdout.close()
+    except OSError:
+        pass
+
+
+def query_codex_rate_limits(codex_bin, timeout=CX_POLL_TIMEOUT):
+    """Query `codex app-server` via stdio JSON-RPC for account rate limits and reset credits.
+    Never reads auth.json, never returns accountId or credit id, never calls consume methods."""
+    proc = subprocess.Popen(
+        [codex_bin, "app-server"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + float(timeout)
+
+    def send(obj):
+        proc.stdin.write(json.dumps(obj) + "\n")
+        proc.stdin.flush()
+
+    def wait_id(req_id):
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("timeout after %gs" % timeout)
+            ready, _, _ = select.select([proc.stdout], [], [], min(0.25, rem))
+            if not ready:
+                continue
+            line = proc.stdout.readline()
+            if not line:
+                raise RuntimeError("codex app-server exited before replying")
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(msg, dict) and msg.get("id") == req_id:
+                return msg
+
+    try:
+        send({"id": 1, "method": "initialize",
+              "params": {"clientInfo": {"name": "mata-watchdog", "version": "0"}}})
+        r1 = wait_id(1)
+        if "error" in r1 or "result" not in r1:
+            err_msg = (r1.get("error") or {}).get("message") if isinstance(r1.get("error"), dict) else "initialize failed"
+            raise RuntimeError("initialize error: %s" % err_msg)
+        send({"method": "initialized"})
+        send({"id": 2, "method": "account/rateLimits/read"})
+        r2 = wait_id(2)
+        if "error" in r2:
+            err_msg = (r2.get("error") or {}).get("message") if isinstance(r2.get("error"), dict) else "read failed"
+            raise RuntimeError("rpc error: %s" % err_msg)
+        res = r2.get("result")
+        rl = res.get("rateLimits") if isinstance(res, dict) else None
+        if not isinstance(rl, dict):
+            raise ValueError("invalid response format: missing rateLimits")
+        plan_type = rl.get("planType") if isinstance(rl.get("planType"), str) else None
+        wins = []
+        for which in ("primary", "secondary"):
+            w = rl.get(which)
+            if isinstance(w, dict) and w.get("usedPercent") is not None:
+                wmin = w.get("windowDurationMins")
+                resets = w.get("resetsAt")
+                wins.append((
+                    int(wmin) if wmin is not None else None,
+                    int(resets) if resets is not None else None,
+                    float(w["usedPercent"]),
+                    plan_type,
+                ))
+        if not wins:
+            raise ValueError("invalid response format: no rate limit windows")
+        rc = res.get("rateLimitResetCredits")
+        rc_count, rc_expires = 0, None
+        if isinstance(rc, dict):
+            cnt = rc.get("availableCount")
+            if isinstance(cnt, (int, float)):
+                rc_count = max(0, int(cnt))
+            expiries = []
+            if isinstance(rc.get("credits"), list):
+                for c in rc["credits"]:
+                    if isinstance(c, dict) and c.get("status", "available") == "available" \
+                            and isinstance(c.get("expiresAt"), (int, float)):
+                        expiries.append(int(c["expiresAt"]))
+            if expiries:
+                rc_expires = min(expiries)
+        return {"windows": wins, "reset_credits_count": rc_count,
+                "reset_credits_expires_at": rc_expires}
+    finally:
+        _terminate_proc(proc)
+
+
+def is_cx_poll_due(conn, now=None, interval=CX_POLL_INTERVAL):
+    now = float(now if now is not None else time.time())
+    row = conn.execute(
+        "SELECT last_attempt_at, in_progress_until FROM cx_poll_state WHERE agent='cx'"
+    ).fetchone()
+    if not row:
+        return True
+    last_att, in_prog = row
+    if in_prog is not None and in_prog > now:
+        return False
+    if last_att is not None and (now - last_att) < interval:
+        return False
+    return True
+
+
+def _claim_cx_poll(conn, now, interval=CX_POLL_INTERVAL, lease=30.0, force=False):
+    if conn.in_transaction:
+        conn.commit()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT last_attempt_at, in_progress_until FROM cx_poll_state WHERE agent='cx'"
+        ).fetchone()
+        if not force and row:
+            last_att, in_prog = row
+            if (in_prog is not None and in_prog > now) or \
+                    (last_att is not None and (now - last_att) < interval):
+                conn.commit()
+                return False
+        conn.execute(
+            "INSERT INTO cx_poll_state(agent, last_attempt_at, in_progress_until) VALUES('cx', ?, ?) "
+            "ON CONFLICT(agent) DO UPDATE SET last_attempt_at=excluded.last_attempt_at, "
+            "in_progress_until=excluded.in_progress_until",
+            (now, now + lease),
+        )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        return False
+
+
+def poll_cx_quota(conn, codex_bin=None, now=None, timeout=CX_POLL_TIMEOUT,
+                  interval=CX_POLL_INTERVAL, force=False):
+    """Rate-limited, cross-process-safe live quota poll for codex. Returns True on success."""
+    now = float(now if now is not None else time.time())
+    lease = max(30.0, float(timeout) + 15.0)
+    if not _claim_cx_poll(conn, now, interval=interval, lease=lease, force=force):
+        return False
+    bin_path = find_codex_bin(codex_bin)
+    if not bin_path:
+        err = _sanitize_error("codex not found")
+        conn.execute("UPDATE cx_poll_state SET in_progress_until=NULL, last_error=? WHERE agent='cx'",
+                     (err,))
+        conn.commit()
+        sys.stderr.write("watchdog: cx quota poll failed: %s\n" % err)
+        return False
+    try:
+        res = query_codex_rate_limits(bin_path, timeout=timeout)
+    except Exception as e:
+        err = _sanitize_error(e)
+        conn.execute("UPDATE cx_poll_state SET in_progress_until=NULL, last_error=? WHERE agent='cx'",
+                     (err,))
+        conn.commit()
+        sys.stderr.write("watchdog: cx quota poll failed: %s\n" % err)
+        return False
+    for wmin, resets, used, plan_type in res["windows"]:
+        canon = _canonical_resets_at(conn, "cx", wmin, resets)
+        conn.execute(
+            "INSERT OR IGNORE INTO quota(agent, ts, window_minutes, resets_at, used_percent, plan_type) "
+            "VALUES(?,?,?,?,?,?)",
+            ("cx", now, wmin, canon, used, plan_type),
+        )
+    conn.execute(
+        "UPDATE cx_poll_state SET last_success_at=?, in_progress_until=NULL, last_error=NULL, "
+        "reset_credits_count=?, reset_credits_expires_at=? WHERE agent='cx'",
+        (now, res["reset_credits_count"], res["reset_credits_expires_at"]),
+    )
+    conn.commit()
+    return True
+
+
+def trigger_cx_poll_async(db_path, now=None, interval=CX_POLL_INTERVAL):
+    """Fire-and-forget background `poll-cx` if due; never blocks UI refresh."""
+    try:
+        conn = connect(db_path)
+        try:
+            due = is_cx_poll_due(conn, now=now, interval=interval)
+        finally:
+            conn.close()
+        if not due:
+            return False
+        cmd = [sys.executable, os.path.abspath(__file__), "--db", db_path, "poll-cx"]
+        if now is not None:
+            cmd += ["--now", str(now)]
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except Exception:
+        return False
 
 # ---------------------------------------------------------------- gm (Antigravity CLI)
 # conversations/<id>.db, table gen_metadata(idx, data): one protobuf row per generation.
@@ -678,14 +998,14 @@ def ticket_usage(conn, pricing, since=None):
 
 def week_estimates(conn, pricing, agent):
     """[(start, end, est_full_usd|None)] per week window instance, newest last."""
+    rows = conn.execute(
+        "SELECT ts, resets_at, used_percent FROM quota WHERE agent=? AND window_minutes=10080 "
+        "AND (bucket IS NULL OR bucket NOT LIKE '3p-%') ORDER BY ts", (agent,)
+    ).fetchall()
     out = []
-    for res, t1, t2 in conn.execute(
-            "SELECT resets_at, MIN(ts), MAX(ts) FROM quota WHERE agent=? AND window_minutes=10080"
-            " AND (bucket IS NULL OR bucket NOT LIKE '3p-%') GROUP BY resets_at ORDER BY MAX(ts)", (agent,)).fetchall():
-        pts = conn.execute(
-            "SELECT ts, used_percent FROM quota WHERE agent=? AND window_minutes=10080 AND "
-            "resets_at IS ? AND (bucket IS NULL OR bucket NOT LIKE '3p-%') ORDER BY ts",
-            (agent, res)).fetchall()
+    for c in _cluster_resets(rows):
+        res, pts = c["resets_at"], c["points"]
+        t1, t2 = pts[0][0], pts[-1][0]
         start = (res - 10080 * 60) if res is not None else t1
         out.append((start, res if res is not None else t2,
                     estimate_full(conn, pricing, agent, pts) or None))
@@ -900,34 +1220,44 @@ def windows(conn, pricing, agent, now):
             "SELECT DISTINCT window_minutes, bucket FROM quota WHERE agent=? "
             "ORDER BY window_minutes IS NULL, bucket LIKE '3p-%', window_minutes, bucket",
             (agent,)).fetchall():
-        ts, resets, used = conn.execute(
+        rows = conn.execute(
             "SELECT ts, resets_at, used_percent FROM quota WHERE agent=? AND window_minutes IS ? "
-            "AND bucket IS ? ORDER BY ts DESC LIMIT 1", (agent, wmin, bk)).fetchone()
+            "AND bucket IS ? ORDER BY ts", (agent, wmin, bk)).fetchall()
+        if not rows:
+            continue
+        clusters = _cluster_resets(rows)
+        latest = clusters[-1]
+        ts, used = latest["points"][-1]
+        resets = latest["resets_at"]
         expired = resets is not None and resets <= now
         est = None
-        primary = wmin is not None and not (bk or "").startswith("3p-")
-        for res, t1, t2 in ([] if not primary else conn.execute(
-                "SELECT resets_at, MIN(ts), MAX(ts) FROM quota WHERE agent=? AND "
-                "window_minutes IS ? AND bucket IS ? GROUP BY resets_at "
-                "ORDER BY MAX(ts) DESC LIMIT 5", (agent, wmin, bk))):
-            e = estimate_full(conn, pricing, agent, conn.execute(
-                "SELECT ts, used_percent FROM quota WHERE agent=? AND window_minutes IS ? "
-                "AND bucket IS ? AND resets_at IS ? ORDER BY ts", (agent, wmin, bk, res)))
-            if e is not None:
-                est = round(e, 2)
-                break
+        is_primary = wmin is not None and not (bk or "").startswith("3p-")
+        if is_primary:
+            for c in reversed(clusters[-5:]):
+                e = estimate_full(conn, pricing, agent, c["points"])
+                if e is not None:
+                    est = round(e, 2)
+                    break
         out.append({"window_minutes": wmin, "label": gm_label(wmin, bk), "bucket": bk,
                     "used_percent": 0.0 if expired else used, "expired": expired,
                     "resets_at": fmt_ts(resets), "resets_at_epoch": resets,
                     "resets_in_minutes": None if resets is None else
                     max(0, int((resets - now) // 60)),
                     "snapshot_at": fmt_ts(ts), "est_full_usd": est,
-                    "history": [] if expired else [
-                        [int(t), u] for t, u in conn.execute(
-                            "SELECT ts, used_percent FROM quota WHERE agent=? AND "
-                            "window_minutes IS ? AND resets_at IS ? AND bucket IS ? ORDER BY ts",
-                            (agent, wmin, resets, bk))]})
+                    "history": [] if expired else [[int(t), u] for t, u in latest["points"]]})
     return out
+
+
+def cx_reset_credits(conn):
+    """Return available free reset credits summary for cx (never includes credit id), or None."""
+    row = conn.execute(
+        "SELECT reset_credits_count, reset_credits_expires_at FROM cx_poll_state WHERE agent='cx'"
+    ).fetchone()
+    if not row or not row[0] or row[0] <= 0:
+        return None
+    cnt, exp = int(row[0]), (int(row[1]) if row[1] is not None else None)
+    return {"available_count": cnt, "expires_at": fmt_ts(exp) if exp is not None else None,
+            "expires_at_epoch": exp}
 
 
 # (tool, provider). User-visible text never shows the cc/cx/gm keys: tag = `[tool] Provider`.
@@ -1006,12 +1336,22 @@ def snapshot(conn, pricing, now=None, show_3p=False):
     by_agent = {k: round(sum(a["usd"] for (ag, _), a in aggregate(
         rows7, pricing, lambda r: (r["agent"], 0)).items() if ag == k), 4) for k in ("cc", "cx", "gm")}
     by_agent["other"] = round(max(0.0, usd7 - sum(by_agent.values())), 4)
+    agent_list = []
+    for ag in agents:
+        ws = windows(conn, pricing, ag, now)
+        ts_row = conn.execute("SELECT MAX(ts) FROM quota WHERE agent=?", (ag,)).fetchone()
+        updated_at = fmt_ts(ts_row[0]) if ts_row and ts_row[0] is not None else None
+        item = {"agent": ag, "display": display(ag), "windows": ws,
+                "quota_updated_at": updated_at}
+        if ag == "cx":
+            rc = cx_reset_credits(conn)
+            if rc is not None:
+                item["reset_credits"] = rc
+        agent_list.append(item)
     snap = {"generated_at": datetime.fromtimestamp(now, TZ).isoformat(timespec="seconds"),
             "timezone": "Asia/Taipei",
             "generated_at_display": fmt_display(now),
-            "agents": [{"agent": ag, "display": display(ag),
-                        "windows": windows(conn, pricing, ag, now)}
-                       for ag in agents],
+            "agents": agent_list,
             "models_7d": m7, "usd_7d": usd7, "models_today": m1, "usd_today": usd1,
             "tickets": tick,
             "ticket_totals": totals, "ticket_totals_7d": totals7,
@@ -1124,7 +1464,12 @@ def usd_text(u):
 
 def quota_block(ag, width):
     a = ag["agent"]
-    lines = [[(" %s " % ag.get("display", display(a))["name"], a)]]
+    updated = ag.get("quota_updated_at") or max(
+        (w.get("snapshot_at") for w in ag["windows"] if w.get("snapshot_at")), default=None)
+    hdr = [(" %s " % ag.get("display", display(a))["name"], a)]
+    if updated and updated != "-":
+        hdr.append((" as of %s" % updated, "dim"))
+    lines = [hdr]
     lw = min(14, max([5] + [len(w["label"]) + 1 for w in ag["windows"]]))
     barw = max(4, min(20, width - 51 - lw))
     for w in ag["windows"]:
@@ -1136,6 +1481,13 @@ def quota_block(ag, width):
                       ("  est full %s" % est, "")])
     if not ag["windows"]:
         lines.append([("no quota data", "dim")])
+    rc = ag.get("reset_credits")
+    if isinstance(rc, dict) and (rc.get("available_count") or 0) > 0:
+        exp = rc.get("expires_at")
+        msg = "reset credits: %d available" % rc["available_count"]
+        if exp and exp != "-":
+            msg += " (expires %s)" % exp
+        lines.append([(msg, "green")])
     return lines
 
 
@@ -1224,9 +1576,11 @@ def load_snapshot(db, pricing_path, show_3p=False):
     conn = connect(db)
     try:
         collect(conn, tap_log=DEFAULT_TAP_LOG)
-        return snapshot(conn, load_pricing(pricing_path), show_3p=show_3p)
+        snap = snapshot(conn, load_pricing(pricing_path), show_3p=show_3p)
     finally:
         conn.close()
+    trigger_cx_poll_async(db)
+    return snap
 
 
 def top(db, pricing_path, interval=30, show_3p=False):
@@ -1352,6 +1706,12 @@ def main(argv=None):
                    help="cc: Claude Code rate_limits; gm: agy quota_buckets")
     t.add_argument("original", nargs="*",
                    help="original command (cc default vibe-island-statusline; gm default none)")
+    pc = sub.add_parser("poll-cx")
+    pc.add_argument("--force", action="store_true")
+    pc.add_argument("--timeout", type=float, default=CX_POLL_TIMEOUT)
+    pc.add_argument("--interval", type=float, default=CX_POLL_INTERVAL)
+    pc.add_argument("--now", type=float, default=None)
+    pc.add_argument("--codex-bin", default=None)
     a = ap.parse_args(argv)
 
     if a.cmd == "statusline-tap":
@@ -1377,9 +1737,15 @@ def main(argv=None):
             top(a.db, a.pricing, a.interval, a.show_3p)
         return 0
     conn = connect(a.db)
+    if a.cmd == "poll-cx":
+        ok = poll_cx_quota(conn, codex_bin=a.codex_bin, now=a.now,
+                           timeout=a.timeout, interval=a.interval, force=a.force)
+        conn.close()
+        return 0 if ok else 1
     if a.cmd == "snapshot":
         if not a.no_collect:
             collect(conn, tap_log=DEFAULT_TAP_LOG)
+            trigger_cx_poll_async(a.db)
         print(json.dumps(snapshot(conn, load_pricing(a.pricing)), ensure_ascii=False))
     elif a.cmd == "collect":
         t0 = time.time()
