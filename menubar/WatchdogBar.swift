@@ -458,6 +458,28 @@ enum IslandGeometry {
         return NSRect(x: x, y: y, width: sz.width, height: sz.height)
     }
 
+    static func hitContains(_ rect: NSRect, point: CGPoint, allowTopOvershoot: Bool = true) -> Bool {
+        guard point.x >= rect.minX && point.x < rect.maxX else { return false }
+        guard point.y >= rect.minY else { return false }
+        if allowTopOvershoot {
+            return true
+        }
+        return point.y <= rect.maxY
+    }
+
+    static func isPointOnUpperScreen(
+        screenPoint: CGPoint,
+        panelFrame: NSRect,
+        screens: [NSRect]
+    ) -> Bool {
+        guard screenPoint.y > panelFrame.maxY else { return false }
+        return screens.contains { s in
+            s.minY >= panelFrame.maxY - 1 &&
+            screenPoint.x >= s.minX && screenPoint.x < s.maxX &&
+            screenPoint.y >= s.minY && screenPoint.y <= s.maxY
+        }
+    }
+
     static func dormantItemFrames(
         in bounds: NSRect,
         parts: [(agent: String, text: String)],
@@ -691,6 +713,8 @@ final class IslandStateMachine: ObservableObject {
 
     private var retractWork: DispatchWorkItem?
     private var sweepWork: DispatchWorkItem?
+    private(set) var mouseEnterCount: Int = 0
+    private(set) var mouseExitCount: Int = 0
 
     static let popOutSpring = Animation.spring(response: 0.52, dampingFraction: 0.78)
     static let retractSpring = Animation.spring(response: 0.38, dampingFraction: 0.94)
@@ -720,6 +744,7 @@ final class IslandStateMachine: ObservableObject {
     }
 
     func mouseEntered() {
+        mouseEnterCount += 1
         cancelRetract()
         switch hoverMode {
         case .hoverAuto:
@@ -774,6 +799,7 @@ final class IslandStateMachine: ObservableObject {
     }
 
     func mouseExited() {
+        mouseExitCount += 1
         guard !pinned else { return }
         scheduleRetract(delayMs: Self.graceDurationMs)
     }
@@ -1988,9 +2014,36 @@ final class IslandTrackingHostView: NSView {
         )
     }
 
+    func isHitPointInside(
+        _ point: CGPoint,
+        rect: NSRect? = nil,
+        panelFrame: NSRect? = nil,
+        screens: [NSRect]? = nil
+    ) -> Bool {
+        let hitRect = rect ?? currentHitRect()
+        var allowTopOvershoot = true
+        if let frame = panelFrame ?? window?.frame {
+            let screenPt = CGPoint(x: frame.minX + point.x, y: frame.minY + point.y)
+            let allScreens = screens ?? NSScreen.screens.map(\.frame)
+            if IslandGeometry.isPointOnUpperScreen(
+                screenPoint: screenPt,
+                panelFrame: frame,
+                screens: allScreens
+            ) {
+                allowTopOvershoot = false
+            }
+        }
+        return IslandGeometry.hitContains(hitRect, point: point, allowTopOvershoot: allowTopOvershoot)
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = superview != nil ? convert(point, from: superview) : point
-        guard currentHitRect().contains(local) else { return nil }
+        guard isHitPointInside(local) else { return nil }
+        if local.y >= bounds.maxY && bounds.height > 0 {
+            let clampedLocal = CGPoint(x: local.x, y: max(bounds.minY, bounds.maxY - 0.5))
+            let clampedPoint = superview != nil ? convert(clampedLocal, to: superview) : clampedLocal
+            return super.hitTest(clampedPoint)
+        }
         return super.hitTest(point)
     }
 
@@ -2009,7 +2062,7 @@ final class IslandTrackingHostView: NSView {
 
     func handlePointerMove(pointInView p: CGPoint) {
         let rect = currentHitRect()
-        let inside = rect.contains(p)
+        let inside = isHitPointInside(p, rect: rect)
         if inside {
             let nx = max(0, min(1, (p.x - rect.minX) / max(1, rect.width)))
             let ny = max(0, min(1, 1.0 - ((p.y - rect.minY) / max(1, rect.height))))
@@ -2064,7 +2117,7 @@ final class DynamicIslandPanelController {
         guard let panel, let host = hostView else { return }
         let loc = NSEvent.mouseLocation
         let ptInPanel = CGPoint(x: loc.x - panel.frame.minX, y: loc.y - panel.frame.minY)
-        let inside = host.currentHitRect().contains(ptInPanel)
+        let inside = host.isHitPointInside(ptInPanel)
         if panel.ignoresMouseEvents == inside {
             panel.ignoresMouseEvents = !inside
         }
@@ -2638,6 +2691,94 @@ func runSelfTest(suite: String, fixture: String?) -> Int32 {
         // S4: dormant compact parts match TitleRule(snap)
         let parts = TitleRule(snap).parts.map { ["agent": $0.agent, "text": $0.text] }
 
+        // AGENTS-570 S01: expanded state stays expanded at bounds.maxY, maxY+1, maxY-0.5 without re-entering/exiting
+        func makeHost(state: IslandState = .dormant) -> (IslandStateMachine, IslandTrackingHostView) {
+            let m = IslandStateMachine(initialState: state)
+            let h = IslandTrackingHostView(frame: NSRect(x: 0, y: 0, width: 720, height: 380))
+            h.machine = m
+            h.model = model
+            h.addSubview(NSView(frame: h.bounds))
+            h.updateTrackingAreas()
+            return (m, h)
+        }
+
+        let maxY = host.bounds.maxY
+        let (smS01, hostS01) = makeHost()
+        let dormS01 = hostS01.currentHitRect()
+        hostS01.handlePointerMove(pointInView: CGPoint(x: dormS01.midX, y: dormS01.midY))
+        let expS01 = hostS01.currentHitRect()
+        let s01HitBelowTop = hostS01.hitTest(CGPoint(x: expS01.midX, y: maxY - 0.5)) != nil
+        let s01HitTopEdge = hostS01.hitTest(CGPoint(x: expS01.midX, y: maxY)) != nil
+        let s01HitAboveTop = hostS01.hitTest(CGPoint(x: expS01.midX, y: maxY + 1)) != nil
+        hostS01.handlePointerMove(pointInView: CGPoint(x: expS01.midX, y: maxY - 0.5))
+        hostS01.handlePointerMove(pointInView: CGPoint(x: expS01.midX, y: maxY))
+        hostS01.handlePointerMove(pointInView: CGPoint(x: expS01.midX + 40, y: maxY))
+        hostS01.handlePointerMove(pointInView: CGPoint(x: expS01.midX - 40, y: maxY))
+        hostS01.handlePointerMove(pointInView: CGPoint(x: expS01.midX, y: maxY + 1))
+        hostS01.handlePointerMove(pointInView: CGPoint(x: expS01.midX, y: maxY - 0.5))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.26))
+        let s01State = smS01.state.rawValue
+        let s01EnterCount = smS01.mouseEnterCount
+        let s01ExitCount = smS01.mouseExitCount
+
+        // AGENTS-570 S02: dormant state expands once when entering directly at top edge (maxY and maxY+1)
+        let (smS02, hostS02) = makeHost()
+        let dormS02 = hostS02.currentHitRect()
+        let s02DormHitBelowTop = hostS02.hitTest(CGPoint(x: dormS02.midX, y: maxY - 0.5)) != nil
+        let s02DormHitTopEdge = hostS02.hitTest(CGPoint(x: dormS02.midX, y: maxY)) != nil
+        let s02DormHitAboveTop = hostS02.hitTest(CGPoint(x: dormS02.midX, y: maxY + 1)) != nil
+        hostS02.handlePointerMove(pointInView: CGPoint(x: dormS02.midX, y: maxY))
+        let s02StateImmediatelyAtTop = smS02.state.rawValue
+        hostS02.handlePointerMove(pointInView: CGPoint(x: dormS02.midX + 10, y: maxY))
+        hostS02.handlePointerMove(pointInView: CGPoint(x: dormS02.midX, y: maxY + 1))
+        hostS02.handlePointerMove(pointInView: CGPoint(x: dormS02.midX, y: maxY - 0.5))
+        let s02State = smS02.state.rawValue
+        let s02EnterCount = smS02.mouseEnterCount
+        let s02ExitCount = smS02.mouseExitCount
+
+        let (smS02Above, hostS02Above) = makeHost()
+        let dormS02Above = hostS02Above.currentHitRect()
+        hostS02Above.handlePointerMove(pointInView: CGPoint(x: dormS02Above.midX, y: maxY + 1))
+        let s02AboveState = smS02Above.state.rawValue
+        let s02AboveEnterCount = smS02Above.mouseEnterCount
+        let s02AboveExitCount = smS02Above.mouseExitCount
+
+        // Multi-monitor: overshoot above top edge is outside when cursor is on an upper display
+        let simPanelFrame = NSRect(x: 360, y: 520, width: 720, height: 380)
+        let lowerScreen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let upperScreen = NSRect(x: 0, y: 900, width: 1920, height: 1080)
+        let upperSingleScreenInside = hostS01.isHitPointInside(
+            CGPoint(x: expS01.midX, y: maxY + 1),
+            panelFrame: simPanelFrame,
+            screens: [lowerScreen]
+        )
+        let upperMultiEdgeInside = hostS01.isHitPointInside(
+            CGPoint(x: expS01.midX, y: maxY),
+            panelFrame: simPanelFrame,
+            screens: [lowerScreen, upperScreen]
+        )
+        let upperMultiAboveInside = hostS01.isHitPointInside(
+            CGPoint(x: expS01.midX, y: maxY + 1),
+            panelFrame: simPanelFrame,
+            screens: [lowerScreen, upperScreen]
+        )
+
+        // AGENTS-570 S03: leaving from left, right, or bottom retracts after 240ms and hitTest is nil
+        func testLeave(_ makeOutside: (NSRect) -> CGPoint) -> (state: String, hitNil: Bool, exitCount: Int) {
+            let (m, h) = makeHost()
+            let dr = h.currentHitRect()
+            h.handlePointerMove(pointInView: CGPoint(x: dr.midX, y: dr.midY))
+            let er = h.currentHitRect()
+            let outPt = makeOutside(er)
+            let hitNil = h.hitTest(outPt) == nil
+            h.handlePointerMove(pointInView: outPt)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.26))
+            return (m.state.rawValue, hitNil, m.mouseExitCount)
+        }
+        let s03Left = testLeave { CGPoint(x: $0.minX - 1, y: maxY) }
+        let s03Right = testLeave { CGPoint(x: $0.maxX, y: maxY) }
+        let s03Bottom = testLeave { CGPoint(x: $0.midX, y: $0.minY - 1) }
+
         func rectArr(_ r: NSRect) -> [Double] { [r.origin.x, r.origin.y, r.size.width, r.size.height] }
         let out: [String: Any] = [
             "initial_state": initialState,
@@ -2655,6 +2796,34 @@ func runSelfTest(suite: String, fixture: String?) -> Int32 {
             "hit_outside_expanded_nil": hitOutExpNil,
             "hit_inside_expanded_non_nil": hitInExpNonNil,
             "dormant_parts": parts,
+            "s01_state_after_top_edge": s01State,
+            "s01_enter_count": s01EnterCount,
+            "s01_exit_count": s01ExitCount,
+            "s01_hit_below_top_non_nil": s01HitBelowTop,
+            "s01_hit_top_edge_non_nil": s01HitTopEdge,
+            "s01_hit_above_top_non_nil": s01HitAboveTop,
+            "s02_state_immediately_at_top": s02StateImmediatelyAtTop,
+            "s02_state_enter_top_edge": s02State,
+            "s02_enter_count": s02EnterCount,
+            "s02_exit_count": s02ExitCount,
+            "s02_dormant_hit_below_top_non_nil": s02DormHitBelowTop,
+            "s02_dormant_hit_top_edge_non_nil": s02DormHitTopEdge,
+            "s02_dormant_hit_above_top_non_nil": s02DormHitAboveTop,
+            "s02_above_state": s02AboveState,
+            "s02_above_enter_count": s02AboveEnterCount,
+            "s02_above_exit_count": s02AboveExitCount,
+            "upper_single_screen_inside": upperSingleScreenInside,
+            "upper_multi_edge_inside": upperMultiEdgeInside,
+            "upper_multi_above_inside": upperMultiAboveInside,
+            "s03_leave_left_state": s03Left.state,
+            "s03_leave_left_hit_nil": s03Left.hitNil,
+            "s03_leave_left_exit_count": s03Left.exitCount,
+            "s03_leave_right_state": s03Right.state,
+            "s03_leave_right_hit_nil": s03Right.hitNil,
+            "s03_leave_right_exit_count": s03Right.exitCount,
+            "s03_leave_bottom_state": s03Bottom.state,
+            "s03_leave_bottom_hit_nil": s03Bottom.hitNil,
+            "s03_leave_bottom_exit_count": s03Bottom.exitCount,
         ]
         return printJSON(out)
 
