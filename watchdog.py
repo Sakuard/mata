@@ -5,6 +5,7 @@ Standard library only. Stores usage numbers, ids, timestamps, model, cwd, branch
 """
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -1271,7 +1272,6 @@ def cx_reset_credits(conn):
 AGENT_DISPLAY = {"cc": ("Claude-Code", "Anthropic"),
                  "cx": ("Codex", "OpenAI"),
                  "gm": ("Antigravity", "Google")}
-NO_QUOTA = {"gm"}  # QUOTA card / menu % only once the agy statusline-tap logged buckets
 
 
 def display(agent):
@@ -1306,6 +1306,34 @@ def model_rows(conn, pricing, since):
     return rows, round(sum(a["usd"] for a in agg.values()), 4)
 
 
+def ticket_runs(conn, pricing, att, since7, since1):
+    """One row per (session, model) attributed to a ticket and active since since7, highest 7d
+    cost first. `id` is an opaque stable hash: no session id, title or path leaves the DB."""
+    rows = [r for r in rows_between(conn, "ts >= ?", (since7,))
+            if (r["agent"], r["session_id"]) in att]
+
+    def key(r):
+        return r["agent"], r["session_id"], r["model"]
+    last = {}
+    for r in rows:
+        if key(r) not in last or r["ts"] >= last[key(r)]["ts"]:
+            last[key(r)] = r
+    today = aggregate([r for r in rows if r["ts"] >= since1], pricing, key)
+    out = []
+    for k, a in aggregate(rows, pricing, key).items():
+        d, r, t = att[k[:2]], last[k], today.get(k, EMPTY())
+        cc = k[0] == "cc"  # same provider / effort rule as ticket_usage
+        out.append({"id": hashlib.sha256("\0".join(map(str, k)).encode()).hexdigest()[:12],
+                    "ticket": d["ticket"], "agent": k[0],
+                    "provider": (d.get("provider") or r["provider"] or "anthropic") if cc
+                    else r["provider"] or "unknown",
+                    "model": k[2], "effort": (d.get("effort") if cc else r["effort"]) or "unknown",
+                    "last_at": int(r["ts"]),
+                    "tokens_7d": a["total"], "usd_7d": usd_or_none(a),
+                    "tokens_today": t["total"], "usd_today": usd_or_none(t)})
+    return sorted(out, key=lambda x: (-(x["usd_7d"] or 0), -x["tokens_7d"], x["id"]))
+
+
 def snapshot(conn, pricing, now=None, show_3p=False):
     now = now or time.time()
     today = datetime.fromtimestamp(now, TZ).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -1329,7 +1357,7 @@ def snapshot(conn, pricing, now=None, show_3p=False):
         return tick, sorted(totals.values(), key=lambda x: -x["usd"])
     tick, totals = roll(ticket_usage(conn, pricing))
     _, totals7 = roll(ticket_usage(conn, pricing, now - 7 * 86400))
-    att = attribute(conn)
+    att = attribute_full(conn)
     rows7 = [r for r in rows_between(conn, "ts >= ?", (now - 7 * 86400,))]
     titles = {(a, s): t for a, s, t in conn.execute("SELECT agent, session_id, title FROM titles")}
     sess = []
@@ -1363,43 +1391,17 @@ def snapshot(conn, pricing, now=None, show_3p=False):
             "tickets": tick,
             "ticket_totals": totals, "ticket_totals_7d": totals7,
             "sessions_7d_unassigned": sess, "usd_by_agent_7d": by_agent,
-            "unassigned_usd_7d": unassigned}
+            "unassigned_usd_7d": unassigned,
+            "runs": ticket_runs(conn, pricing, att, now - 7 * 86400, today.timestamp())}
     return snap if show_3p else hide_3p(snap)
 
 
-# ---------------------------------------------------------------- top (curses)
-# A frame is a list of lines; a line is a list of (text, style) segments.
-# Styles: "" plain, "bold", "dim", "green", "yellow", "red", "grey", "cc", "cx", "gm",
-# "strata", "border". Plain text = join of the texts (used by `top --once`).
-
-EFFORT_STYLE = {"low": "green", "medium": "yellow", "high": "red"}
-PROVIDER_STYLE = {"anthropic": "cc", "openai": "cx", "strata": "strata", "google": "gm"}
-
-
-def row_style(r):
-    """Agent colour, except a strata-provider row is purple."""
-    return "strata" if r.get("provider") == "strata" else r["agent"]
-
+# ---------------------------------------------------------------- menu bar title, TUI loader
+# The terminal UI itself is in mata_tui.py.
 
 def color_for(pct):
     """1 green (<=50), 2 yellow (<=80), 3 red."""
     return 1 if pct <= 50 else (2 if pct <= 80 else 3)
-
-
-def bar_style(agent, pct):
-    c = color_for(pct or 0)
-    return agent if c == 1 else ("yellow" if c == 2 else "red")
-
-
-def effort_style(effort):
-    return EFFORT_STYLE.get((effort or "").lower(), "grey")
-
-
-def hm(minutes):
-    """top / window format: 3h 45m, 150h 05m."""
-    if minutes is None:
-        return "-"
-    return "%dh %02dm" % (minutes // 60, minutes % 60)
 
 
 def title_rule(snap):
@@ -1421,164 +1423,6 @@ def title_rule(snap):
     return {"dot": ("green", "yellow", "red")[color_for(hi) - 1], "parts": parts}
 
 
-def bar(pct, width):
-    n = max(0, min(width, int(round((pct or 0) * width / 100.0))))
-    return "█" * n + "░" * (width - n)
-
-
-def seg_len(line):
-    return sum(len(t) for t, _ in line)
-
-
-def clip(line, width):
-    out, n = [], 0
-    for t, s in line:
-        if n >= width:
-            break
-        t = t[:width - n]
-        out.append((t, s))
-        n += len(t)
-    return out
-
-
-def pad(line, width):
-    line = clip(line, width)
-    return line + [(" " * (width - seg_len(line)), "")]
-
-
-def fit(text, n, right=False):
-    text = str(text)[:n]
-    return text.rjust(n) if right else text.ljust(n)
-
-
-def boxed(title, right, body, width):
-    """Box with title on the top border and optional text on its right."""
-    inner = width - 4
-    t = "─ " + title + " "
-    r = (" " + right + " ─") if right else ""
-    fill = max(0, width - 2 - len(t) - len(r))
-    out = [[("╭", "border"), ("─ ", "border"), (title, "bold"), (" " + "─" * fill, "border"),
-            (r[:-2], "bold"), (" ─" if r else "", "border"), ("╮", "border")]]
-    for b in body:
-        out.append([("│ ", "border")] + pad(b, inner) + [(" │", "border")])
-    out.append([("╰" + "─" * (width - 2) + "╯", "border")])
-    return [clip(l, width) for l in out]
-
-
-def usd_text(u):
-    return "unknown" if u is None else "$%.2f" % u
-
-
-def quota_block(ag, width):
-    a = ag["agent"]
-    updated = ag.get("quota_updated_at") or max(
-        (w.get("snapshot_at") for w in ag["windows"] if w.get("snapshot_at")), default=None)
-    hdr = [(" %s " % ag.get("display", display(a))["name"], a)]
-    if updated and updated != "-":
-        hdr.append((" as of %s" % updated, "dim"))
-    lines = [hdr]
-    lw = min(14, max([5] + [len(w["label"]) + 1 for w in ag["windows"]]))
-    barw = max(4, min(20, width - 51 - lw))
-    for w in ag["windows"]:
-        p = w["used_percent"] or 0
-        est = "-" if w["est_full_usd"] is None else "$%.2f" % w["est_full_usd"]
-        lines.append([(fit(w["label"], lw), a), ("[", ""), (bar(p, barw), bar_style(a, p)),
-                      ("] ", ""), ("%5.1f%%" % p, bar_style(a, p)),
-                      ("  resets in %-8s" % hm(w["resets_in_minutes"]), ""),
-                      ("  est full %s" % est, "")])
-    if not ag["windows"]:
-        lines.append([("no quota data", "dim")])
-    rc = ag.get("reset_credits")
-    if isinstance(rc, dict) and (rc.get("available_count") or 0) > 0:
-        exp = rc.get("expires_at")
-        msg = "reset credits: %d available" % rc["available_count"]
-        if exp and exp != "-":
-            msg += " (expires %s)" % exp
-        lines.append([(msg, "green")])
-    return lines
-
-
-def top_frame(snap, period, width, height):
-    width, height = max(20, width), max(1, height)
-    inner = width - 4
-    keys = "[q] Quit  [r] Refresh  [t] Today/7d"
-    ts = snap.get("generated_at_display") or snap["generated_at"]
-    left = [("● ", "green"), ("watchdog", "bold"), ("  " + ts, "dim")]
-    gap = width - seg_len(left) - len(keys)
-    head = left + ([(" " * gap, ""), (keys, "dim")] if gap >= 2 else [])
-    F = [clip(head, width), []]
-
-    # QUOTA: side by side when each column has room, else stacked.
-    qa = [ag for ag in snap["agents"] if ag["agent"] not in NO_QUOTA or ag["windows"]]
-    blocks = [quota_block(ag, (inner - 2) // 2) for ag in qa]
-    colw = (inner - 2) // 2
-    body = []
-    if len(blocks) >= 2 and colw >= 62:  # pairs side by side (cc|cx, then gm)
-        blocks = [quota_block(ag, colw) for ag in qa]
-        for j in range(0, len(blocks), 2):
-            pair = blocks[j:j + 2]
-            if j:
-                body.append([])
-            for i in range(max(len(x) for x in pair)):
-                l = pair[0][i] if i < len(pair[0]) else []
-                r = pair[1][i] if len(pair) > 1 and i < len(pair[1]) else []
-                body.append(pad(l, colw) + ([("  ", "")] + r if r else []))
-    else:
-        blocks = [quota_block(ag, inner) for ag in qa]
-        for i, b in enumerate(blocks):
-            body += ([[]] if i else []) + b
-    F += boxed("QUOTA", "", body, width) + [[]]
-
-    # LAST 7 DAYS / TODAY BY AGENT/MODEL
-    rows = snap["models_7d"] if period == "7d" else snap["models_today"]
-    usd = snap["usd_7d"] if period == "7d" else snap["usd_today"]
-    top_usd = max([r["usd"] for r in rows if r["usd"]] or [0])
-    modw = max(8, min(28, inner - 24 - 1 - 26))
-    room = inner - 24 - modw - 1 - 26
-    barw = min(30, room - 2)
-    body = []
-    for r in rows:
-        a = row_style(r)
-        l = [(fit(display(r["agent"])["tag"], 24), a), (fit(r["model"], modw) + " ", "")]
-        if barw >= 4:
-            frac = (r["usd"] or 0) / top_usd * 100 if top_usd and r["usd"] is not None else 0
-            l += [("[", ""), (bar(frac, barw), a), ("]", ""), (" " * (room - barw - 2), "")]
-        else:
-            l += [(" " * max(0, room), "")]
-        l += [(fit(num(r["tokens"]), 15, True), ""), (fit(usd_text(r["usd"]), 11, True), "")]
-        body.append(l)
-    F += boxed("LAST 7 DAYS BY AGENT/MODEL" if period == "7d" else "TODAY BY AGENT/MODEL",
-               "total $%.2f" % usd, body, width) + [[]]
-
-    # TICKETS
-    n = len({t["ticket"] for t in snap["tickets"]})
-    modw = max(8, inner - 13 - 14 - 11 - 8 - 8 - 13 - 9)
-    hdr = [(fit("TICKET", 13) + fit("AGENT", 14) + fit("PROVIDER", 11) + fit("MODEL", modw)
-            + fit("EFFORT", 8) + fit("WEEK %", 8, True) + fit("TOKENS", 13, True) + fit("COST", 9, True), "bold")]
-    body = [hdr]
-    for t in snap["tickets"]:
-        e = (t["effort"] or "unknown").upper()
-        body.append([(fit(t["ticket"], 13), ""), (fit("[%s]" % display(t["agent"])["short"], 14), row_style(t)),
-                     (fit(t["provider"], 11), PROVIDER_STYLE.get(t["provider"], "")),
-                     (fit(t["model"], modw), ""), (fit(e, 8), effort_style(t["effort"])),
-                     (fit(pct_text(t.get("week_pct")), 8, True), ""),
-                     (fit(num(t["tokens"]), 13, True), ""),
-                     (fit(usd_text(t["usd"]), 9, True), "")])
-    F += boxed("TICKETS", "%d tickets" % n, body, width)
-    return [clip(l, width) for l in F[:height]]
-
-
-def frame_text(frame):
-    return "\n".join("".join(t for t, _ in l).rstrip() for l in frame)
-
-
-def top_lines(snap, period, width=160, height=200):
-    """[(text, colour pair)] kept for callers that want whole lines."""
-    pair = {"green": 1, "yellow": 2, "red": 3}
-    return [("".join(t for t, _ in l), next((pair[s] for _, s in l if s in pair), 0))
-            for l in top_frame(snap, period, width, height)]
-
-
 def load_snapshot(db, pricing_path, show_3p=False):
     conn = connect(db)
     try:
@@ -1588,54 +1432,6 @@ def load_snapshot(db, pricing_path, show_3p=False):
         conn.close()
     trigger_cx_poll_async(db)
     return snap
-
-
-def top(db, pricing_path, interval=30, show_3p=False):
-    import curses
-
-    def run(scr):
-        curses.curs_set(0)
-        attr = {}
-        if curses.has_colors():
-            curses.start_color()
-            curses.use_default_colors()
-            rich = curses.COLORS >= 256
-            spec = {"green": curses.COLOR_GREEN, "yellow": curses.COLOR_YELLOW,
-                    "red": curses.COLOR_RED, "grey": 244 if rich else curses.COLOR_WHITE,
-                    "cc": 173 if rich else curses.COLOR_RED,
-                    "cx": 73 if rich else curses.COLOR_CYAN,
-                    "gm": 33 if rich else curses.COLOR_BLUE,
-                    "strata": 141 if rich else curses.COLOR_MAGENTA,
-                    "border": 240 if rich else curses.COLOR_BLUE,
-                    "dim": 250 if rich else curses.COLOR_WHITE}
-            for i, (k, c) in enumerate(spec.items(), 1):
-                curses.init_pair(i, c, -1)
-                attr[k] = curses.color_pair(i)
-        attr["bold"] = curses.A_BOLD
-        scr.timeout(1000)
-        period, snap, last = "7d", None, 0
-        while True:
-            if snap is None or time.time() - last >= interval:
-                snap, last = load_snapshot(db, pricing_path, show_3p), time.time()
-            scr.erase()
-            h, w = scr.getmaxyx()
-            for y, line in enumerate(top_frame(snap, period, w - 1, h)):
-                x = 0
-                for text, style in line:
-                    try:
-                        scr.addnstr(y, x, text, max(0, w - 1 - x), attr.get(style, 0))
-                    except curses.error:
-                        pass
-                    x += len(text)
-            scr.refresh()
-            k = scr.getch()
-            if k in (ord("q"), ord("Q")):
-                return
-            if k in (ord("r"), ord("R")):
-                snap = None
-            if k in (ord("t"), ord("T")):
-                period = "today" if period == "7d" else "7d"
-    curses.wrapper(run)
 
 
 # ---------------------------------------------------------------- statusline tap
@@ -1672,9 +1468,9 @@ def day(s):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="watchdog")
+    ap = argparse.ArgumentParser(prog="mata", epilog="No command: open the terminal UI (top).")
     ap.add_argument("--db", default=DEFAULT_DB)
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="cmd")
     c = sub.add_parser("collect")
     c.add_argument("--cc-root", default=CC_ROOT)
     c.add_argument("--cx-root", default=CX_ROOT)
@@ -1697,12 +1493,13 @@ def main(argv=None):
     sn.add_argument("--json", action="store_true", required=True)
     sn.add_argument("--pricing", default=DEFAULT_PRICING)
     sn.add_argument("--no-collect", action="store_true")
-    tp = sub.add_parser("top")
+    tp = sub.add_parser("top", help="terminal UI (the default command)")
     tp.add_argument("--pricing", default=DEFAULT_PRICING)
     tp.add_argument("--interval", type=int, default=30)
     tp.add_argument("--once", action="store_true", help="print one plain-text frame and exit")
     tp.add_argument("--width", type=int, default=160)
     tp.add_argument("--height", type=int, default=45)
+    tp.add_argument("--view", choices=("usage", "models", "tickets", "help"), default="usage")
     tp.add_argument("--period", choices=("7d", "today"), default="7d")
     tp.add_argument("--snapshot", help="render this snapshot JSON file (no collect)")
     tp.add_argument("--show-3p", action="store_true",
@@ -1719,7 +1516,10 @@ def main(argv=None):
     pc.add_argument("--interval", type=float, default=CX_POLL_INTERVAL)
     pc.add_argument("--now", type=float, default=None)
     pc.add_argument("--codex-bin", default=None)
+    argv = sys.argv[1:] if argv is None else list(argv)
     a = ap.parse_args(argv)
+    if a.cmd is None:
+        a = ap.parse_args(argv + ["top"])
 
     if a.cmd == "statusline-tap":
         try:
@@ -1731,18 +1531,20 @@ def main(argv=None):
             pass
         return 0
     if a.cmd == "top":
+        import mata_tui
+
+        def load():
+            if not a.snapshot:
+                return load_snapshot(a.db, a.pricing, a.show_3p)
+            with open(a.snapshot) as f:
+                snap = json.load(f)
+            return snap if a.show_3p else hide_3p(snap)
+        state = mata_tui.new_state(a.view, a.period)
         if a.once:
-            if a.snapshot:
-                with open(a.snapshot) as f:
-                    snap = json.load(f)
-            else:
-                snap = load_snapshot(a.db, a.pricing, a.show_3p)
-            if not a.show_3p:
-                hide_3p(snap)
-            print(frame_text(top_frame(snap, a.period, a.width, a.height)))
-        else:
-            top(a.db, a.pricing, a.interval, a.show_3p)
-        return 0
+            print(mata_tui.plain(mata_tui.frame(state, load(), a.width, a.height,
+                                                mata_tui.short_host(), fill=False)))
+            return 0
+        return mata_tui.run(load, state, a.interval)
     conn = connect(a.db)
     if a.cmd == "poll-cx":
         ok = poll_cx_quota(conn, codex_bin=a.codex_bin, now=a.now,
