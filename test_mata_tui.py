@@ -207,7 +207,7 @@ class Pure(unittest.TestCase):
         self.assertEqual(rows[0].strip("│").split(), [
             "DEMO-1", "3", "anthropic,openai", "claude-opus-5-5", "5780.0k", "$12.25"])
         self.assertEqual(rows[2].strip("│").split()[-1], "-")  # unknown price, never $0.00
-        st = press(st, self.s, "j", "k", "k", "j")
+        st = press(st, self.s, "j", "k", "k")
         self.assertEqual(st["stack"][-1]["key"], "DEMO-1")
         st = press(st, self.s, "j")
         inside = press(st, self.s, "enter")
@@ -316,7 +316,7 @@ class Pure(unittest.TestCase):
         for i in range(61):
             lines = ui.frame(st, self.s, 94, 16)
             sel = ["".join(t for t, _ in l) for l in lines if any("@sel" in s for _, s in l)]
-            self.assertEqual(sel[0].split()[1], "DEMO-%d" % (i % 60))
+            self.assertEqual(sel[0].split()[1], "DEMO-%d" % min(i, 59))
             self.assertEqual(len(lines), 16)
             self.assertIn("tickets", "".join(t for t, _ in lines[-1]))
             st = press(st, self.s, "j")
@@ -330,6 +330,42 @@ class Pure(unittest.TestCase):
         end = press(st, self.s, *["j"] * 50)
         self.assertIn("quit", "".join(text(end, self.s, 54, 12)))
         self.assertNotEqual(press(end, self.s, "k"), end)
+
+    def long_lists(self):
+        """(row count, start state) of lists that are longer than a 16-row screen."""
+        self.s["runs"] = [a_run(i, "DEMO-%d" % i, "cc", "anthropic", "claude-opus-5-5", 1000, 99.0 - i)
+                          for i in range(40)]
+        self.s["runs"] += [a_run(100 + i, "DEMO-0", "cc", "anthropic", "claude-opus-5-5", 1000, 50.0 - i)
+                           for i in range(29)]
+        for name, n, keys in (("tickets", 40, ("3",)), ("ticket-detail", 30, ("3", "enter"))):
+            st = press(ui.new_state(), self.s, *keys)
+            self.assertEqual(view_of(st), name)
+            yield name, n, st
+
+    def index(self, st):
+        v = st["stack"][-1]
+        return ui.selected(v, ui.view_items(st, self.s, v))
+
+    def test_AGENTS_605_S1_down_stops_at_the_last_row(self):
+        for name, n, st in self.long_lists():
+            for key in ("j", "down"):
+                with self.subTest(view=name, key=key):
+                    last = press(st, self.s, *[key] * (n - 1))
+                    self.assertEqual(self.index(last), n - 1)
+                    after = press(last, self.s, key)
+                    self.assertEqual(self.index(after), n - 1)
+                    self.assertEqual(ui.frame(after, self.s, 94, 16), ui.frame(last, self.s, 94, 16))
+                    self.assertEqual(self.index(press(after, self.s, "k")), n - 2)
+
+    def test_AGENTS_605_S2_up_stops_at_the_first_row(self):
+        for name, n, st in self.long_lists():
+            for key in ("k", "up"):
+                with self.subTest(view=name, key=key):
+                    self.assertEqual(self.index(st), 0)
+                    after = press(st, self.s, key)
+                    self.assertEqual(self.index(after), 0)
+                    self.assertEqual(ui.frame(after, self.s, 94, 16), ui.frame(st, self.s, 94, 16))
+                    self.assertEqual(self.index(press(after, self.s, "j")), 1)
 
     def test_AGENTS_600_colours(self):
         self.assertEqual(ui.colour_mode({"NO_COLOR": "1", "COLORTERM": "truecolor"}), "none")
