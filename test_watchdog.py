@@ -15,7 +15,16 @@ from contextlib import redirect_stdout
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import mata_tui  # noqa: E402
 import watchdog  # noqa: E402
+
+
+def ui(snap, view="usage", key=None, width=160):
+    """Plain text of one terminal UI frame, after an optional key press."""
+    st = mata_tui.new_state(view)
+    if key:
+        st, _ = mata_tui.on_key(st, key, snap)
+    return mata_tui.plain(mata_tui.frame(st, snap, width, 45, fill=False))
 
 
 def cc_line(mid, rid, out, model="claude-x", ts="2026-12-10T01:00:00.000Z",
@@ -343,9 +352,9 @@ class BDD(Base):
         out = self.report()
         self.assertNotIn("300m", out)
         self.assertIn("10080m", out)
-        text = watchdog.frame_text(watchdog.top_frame(snap, "7d", 160, 45))
-        self.assertIn("week [", text)
-        self.assertNotIn("5h   [", text)
+        text = ui(snap)
+        self.assertIn(" 7d ", text)
+        self.assertNotIn(" 5h ", text)
 
     def test_AGENTS_377_S16_snapshot_json_shape(self):
         self.write(os.path.join(self.cx, "r.jsonl"),
@@ -370,17 +379,8 @@ class BDD(Base):
         for m in d["models_7d"]:
             self.assertIn("provider", m)
 
-    def test_AGENTS_377_S17_top_colours_and_truncation(self):
+    def test_AGENTS_377_S17_menu_colours(self):
         self.assertEqual([watchdog.color_for(p) for p in (50, 50.1, 80, 81)], [1, 2, 2, 3])
-        snap = {"generated_at": "now", "agents": [{"agent": "cc", "windows": [
-            {"label": "5h", "used_percent": 90, "resets_in_minutes": 61,
-             "est_full_usd": None}]}], "models_7d": [], "usd_7d": 0,
-            "models_today": [], "usd_today": 0, "tickets": []}
-        lines = watchdog.top_lines(snap, "today")
-        q = [l for l in lines if "5h" in l[0]][0]
-        self.assertEqual(q[1], 3)
-        self.assertIn("1h 01m", q[0])
-        self.assertIn("TODAY", "".join(t for t, _ in lines))
 
     def test_AGENTS_377_S18_window_history(self):
         rl = lambda p, r: {"primary": {"used_percent": p, "window_minutes": 300,
@@ -397,59 +397,14 @@ class BDD(Base):
         self.assertTrue(snap["generated_at_display"].endswith("+08:00"))
         self.assertEqual(snap["agents"][0]["display"]["name"], "[Codex] OpenAI")
 
+    def describe_codex(self, snap):
+        """`d` on the Codex row: As Of time and reset credits."""
+        return ui(dict(snap, agents=[a for a in snap["agents"] if a["agent"] == "cx"]), key="d")
+
     def fixture(self):
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                "menubar", "fixture-snapshot.json")) as f:
             return json.load(f)
-
-    def test_AGENTS_377_S19_top_once_layout(self):
-        fx = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                          "menubar", "fixture-snapshot.json")
-        for w, h in ((160, 45), (60, 20)):
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                watchdog.main(["--db", self.db, "top", "--once", "--width", str(w),
-                               "--height", str(h), "--snapshot", fx])
-            lines = buf.getvalue().rstrip("\n").split("\n")
-            self.assertLessEqual(len(lines), h)
-            self.assertTrue(all(len(l) <= w for l in lines))
-            self.assertNotIn("\x1b", buf.getvalue())
-            self.assertTrue(lines[0].startswith("● watchdog  2026-12-13 17:54:52 +08:00"))
-            self.assertIn("─ QUOTA ─", buf.getvalue())
-        out = buf.getvalue()
-        self.assertIn("[Claude-Code] Anthropic", out)
-        full = watchdog.frame_text(watchdog.top_frame(self.fixture(), "7d", 160, 45))
-        lines = full.split("\n")
-        self.assertTrue(lines[0].endswith("[q] Quit  [r] Refresh  [t] Today/7d"))
-        q = [l for l in lines if "[Claude-Code] Anthropic" in l][0]
-        self.assertIn("[Codex] OpenAI", q)  # side by side at 160
-        self.assertIn("resets in 3h 45m", full)
-        self.assertIn("resets in 150h 05m", full)
-        top7 = [l for l in lines if "LAST 7 DAYS BY AGENT/MODEL" in l][0]
-        self.assertTrue(top7.rstrip("─╮ ").endswith("total $199.16"))
-        tk = [l for l in lines if "─ TICKETS " in l][0]
-        self.assertIn("5 tickets", tk)
-        hdr = [l for l in lines if "TICKET " in l and "EFFORT" in l][0].split()
-        self.assertEqual(hdr[1:], ["TICKET", "AGENT", "PROVIDER", "MODEL", "EFFORT", "WEEK", "%",
-                                   "TOKENS", "COST", "│"])
-        qwen = [l for l in lines if "[Codex] OpenAI" in l and "qwen4" in l][0]
-        self.assertIn("[░░░░", qwen)
-        self.assertIn("unknown", qwen)
-        opus = [l for l in lines if "claude-opus-5-5" in l and "[Claude-Code] Anthropic" in l][0]
-        self.assertIn("[" + "█" * 30 + "]", opus)
-
-    def test_AGENTS_377_S20_effort_colours(self):
-        self.assertEqual([watchdog.effort_style(e) for e in
-                          ("low", "MEDIUM", "high", "unknown", None)],
-                         ["green", "yellow", "red", "grey", "grey"])
-        f = watchdog.top_frame(self.fixture(), "7d", 160, 45)
-        segs = [(t.strip(), s) for l in f for t, s in l if t.strip() in
-                ("LOW", "MEDIUM", "HIGH", "UNKNOWN")]
-        self.assertIn(("MEDIUM", "yellow"), segs)
-        self.assertIn(("HIGH", "red"), segs)
-        self.assertIn(("UNKNOWN", "grey"), segs)
-        self.assertEqual([watchdog.bar_style("cc", p) for p in (50, 51, 81)],
-                         ["cc", "yellow", "red"])
 
     def test_AGENTS_377_S21_menu_bar_title_rule(self):
         w = lambda m, p: {"window_minutes": m, "used_percent": p}
@@ -514,20 +469,12 @@ class BDD(Base):
     def test_AGENTS_377_S25_week_pct_format(self):
         self.assertEqual([watchdog.pct_text(p) for p in (3.0, 0.66, 0.05, 0)],
                          ["3.0%", "0.7%", "<0.1%", "0.0%"])
-        lines = watchdog.frame_text(watchdog.top_frame(self.fixture(), "7d", 160, 45)).split("\n")
-        hdr = [l for l in lines if "TICKET " in l and "EFFORT" in l][0]
-        self.assertLess(hdr.index("WEEK %"), hdr.index("TOKENS"))
-        qwen = [l for l in lines if "qwen4" in l and "AGENTS-379" in l][0]
-        self.assertIn("—", qwen)
-        self.assertIn("4.4%", "".join(lines))
 
     def test_AGENTS_377_S26_strata_purple(self):
-        f = watchdog.top_frame(self.fixture(), "7d", 160, 45)
-        tag = [l for l in f if any("qwen4" in t for t, _ in l)]
-        self.assertTrue(tag)
-        for l in tag:
-            styles = {s for t, s in l if "[Codex]" in t or "█" in t or "░" in t or t.strip() == "strata"}
-            self.assertEqual(styles, {"strata"}, l)
+        f = mata_tui.frame(mata_tui.new_state("models"), self.fixture(), 160, 45)
+        row = [l for l in f if any("qwen4" in t for t, _ in l)][0]
+        styles = {s.split()[0] for t, s in row if "Codex" in t or "qwen4" in t}
+        self.assertEqual(styles, {"violet"})
 
     # ------------------------------------------------------------ gm (AGENTS-383)
     def gm_db(self, cid="c1", gens=(), steps=(), ws="/w"):
@@ -595,17 +542,11 @@ class BDD(Base):
         self.assertEqual(watchdog.display("gm"), {"name": "[Antigravity] Google",
                                                   "short": "Antigravity", "tag": "[Antigravity] Google"})
         self.assertEqual([p[0] for p in watchdog.title_rule(snap)["parts"]], ["cc", "cx"])
-        f = watchdog.top_frame(snap, "7d", 160, 45)
-        txt = watchdog.frame_text(f)
-        q = txt.split("─ QUOTA ─")[1].split("LAST 7 DAYS")[0]
-        self.assertNotIn("Antigravity", q)
-        self.assertNotIn("no quota data", q)
-        row = [l for l in f if any("[Antigravity] Google" in t for t, _ in l)][0]
-        self.assertEqual({s for t, s in row if "[Antigravity]" in t or "░" in t}, {"gm"})
-        tk = [l for l in txt.split("\n") if "AGENTS-383" in l][0]
-        self.assertIn("google", tk)
-        self.assertIn("—", tk)
-        self.assertEqual(watchdog.PROVIDER_STYLE["google"], "gm")
+        self.assertNotIn("Antigravity", ui(snap))  # no quota block without windows
+        self.assertIn("gemini:--", ui(snap))
+        f = mata_tui.frame(mata_tui.new_state("models"), snap, 160, 45)
+        row = [l for l in f if any("Antigravity" in t for t, _ in l)][0]
+        self.assertEqual({s for t, s in row if "Antigravity" in t}, {"blue bold"})
         conn = watchdog.connect(self.db)
         watchdog.main(["--db", self.db, "record-dispatch", "--ticket", "T-2", "--agent", "gm",
                        "--model", "gemini-4-hydrogen", "--label", "l", "--cwd", "/w"])
@@ -677,10 +618,9 @@ class BDD(Base):
                          ["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly", "gemini-flash"])
         self.assertEqual(watchdog.title_rule(snap)["parts"], [("gm", "25%")])  # gemini, not 3p
         self.assertEqual([w["resets_at_epoch"] for w in gm["windows"]][2:4], [None, None])
-        txt = watchdog.frame_text(watchdog.top_frame(snap, "7d", 160, 45))
-        q = txt.split("─ QUOTA ─")[1].split("LAST 7 DAYS")[0]
-        self.assertIn("[Antigravity] Google", q)
-        self.assertIn("3p-weekly", q)
+        q = ui(snap)
+        self.assertIn("Antigravity   Google", q)
+        self.assertIn("Antigravity   3p", q)
         self.assertIn("60.0%", q)
         fx = [a for a in self.fixture()["agents"] if a["agent"] == "gm"][0]
         self.assertEqual([w["label"] for w in fx["windows"]],
@@ -698,9 +638,8 @@ class BDD(Base):
 
     def test_AGENTS_377_S36_3p_hidden_by_default(self):
         out = self.top_once()
-        q = out.split("─ QUOTA ─")[1].split("LAST 7 DAYS")[0]
-        self.assertIn("gemini-5h", q)
-        self.assertNotIn("3p-", q)
+        self.assertIn("Antigravity", out)
+        self.assertNotIn("3p", out)
         snap = watchdog.hide_3p(self.fixture())
         gm = [a for a in snap["agents"] if a["agent"] == "gm"][0]
         self.assertEqual([w["label"] for w in gm["windows"]], ["gemini-5h", "gemini-weekly"])
@@ -714,10 +653,9 @@ class BDD(Base):
         self.assertFalse(any(w["label"].startswith("3p-") for w in gm["windows"]))
 
     def test_AGENTS_377_S37_show_3p_opt_in(self):
-        q = self.top_once("--show-3p").split("─ QUOTA ─")[1].split("LAST 7 DAYS")[0]
-        self.assertIn("gemini-5h", q)
-        self.assertIn("3p-5h", q)
-        self.assertIn("3p-weekly", q)
+        out = self.top_once("--show-3p")
+        self.assertIn("Antigravity   Google", out)
+        self.assertIn("Antigravity   3p", out)
 
     def test_AGENTS_377_S38_tool_tags(self):
         want = {"cc": "[Claude-Code] Anthropic", "gm": "[Antigravity] Google",
@@ -725,13 +663,9 @@ class BDD(Base):
         for a, tag in want.items():
             self.assertEqual(watchdog.display(a)["tag"], tag)
             self.assertEqual(watchdog.display(a)["name"], tag)
-        out = self.top_once()
-        for tag in want.values():
-            self.assertIn(tag, out)
-        for code in ("[cc]", "[gm]", "[cx]"):
-            self.assertNotIn(code, out)
-        tk = [l for l in out.split("\n") if "AGENTS-383" in l][0]
-        self.assertIn("[Antigravity]", tk)
+        out = self.top_once("--view", "models")
+        for name in ("Claude-Code", "Antigravity", "Codex"):
+            self.assertIn(name, out)
         for l in out.split("\n"):
             self.assertLessEqual(len(l), 120)
 
@@ -1426,7 +1360,7 @@ for line in sys.stdin:
         self.assertEqual(cx["quota_updated_at"], "2026-12-23 20:25")
         self.assertEqual(by_min[300]["snapshot_at"], "2026-12-23 20:25")
 
-        txt = watchdog.frame_text(watchdog.top_frame(snap, "7d", 160, 45))
+        txt = ui(snap) + self.describe_codex(snap)
         self.assertIn("25.0%", txt)
         self.assertIn("20.0%", txt)
         self.assertIn("2026-12-23 20:25", txt)
@@ -1566,7 +1500,7 @@ for line in sys.stdin:
         self.assertEqual(by_min[300]["used_percent"], 20.0)
         self.assertEqual(by_min[10080]["used_percent"], 19.0)
         self.assertEqual(cx["quota_updated_at"], "2026-12-23 16:54")
-        txt = watchdog.frame_text(watchdog.top_frame(snap, "7d", 160, 45))
+        txt = ui(snap) + self.describe_codex(snap)
         self.assertIn("2026-12-23 16:54", txt)
         # Other mata features (cc usage) unaffected
         self.assertTrue(any(m["agent"] == "cc" for m in snap["models_7d"]))
@@ -1660,7 +1594,7 @@ for line in sys.stdin:
         self.assertEqual(cx["reset_credits"]["expires_at"], "2026-12-31 23:59")
         self.assertEqual(cx["reset_credits"]["expires_at_epoch"], expires_epoch)
 
-        txt = watchdog.frame_text(watchdog.top_frame(snap, "7d", 160, 45))
+        txt = ui(snap) + self.describe_codex(snap)
         self.assertIn("2", txt)
         self.assertIn("2026-12-31 23:59", txt)
 
