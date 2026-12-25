@@ -427,6 +427,94 @@ class Cli(unittest.TestCase):
             self.assertNotIn(private, json.dumps(runs))
 
 
+class Unpriced(unittest.TestCase):
+    """AGENTS-601: usage without a price is marked, never silently left out of the total."""
+    NOTE = "tokens have no price, not in total"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.conn = watchdog.connect(os.path.join(tmp.name, "t.db"))
+        self.addCleanup(self.conn.close)
+        self.pricing = watchdog.load_pricing(os.path.join(HERE, "pricing.json"))
+
+    def use(self, name, ts, n):
+        self.conn.execute("INSERT INTO usage(event_key, agent, session_id, model, ts, input, total)"
+                          " VALUES(?,'cc','s',?,?,?,?)", ("%s%d" % (name, ts), name, ts, n, n))
+
+    def quota(self, ts, pct):
+        self.conn.execute("INSERT INTO quota VALUES('cc',?,10080,?,?,'x',NULL)",
+                          (ts, NOW + 86400, pct))
+
+    def snap(self):
+        return watchdog.snapshot(self.conn, self.pricing, NOW)
+
+    def screen(self, snap, period="7d", cols=94, rows=30, view="models"):
+        return text(ui.new_state(view, period), snap, cols, rows)
+
+    def test_AGENTS_601_S1_opus_5_6_is_priced(self):
+        self.use("claude-opus-5-6", NOW - 60, 10**6)
+        self.use("claude-sonnet-5-5", NOW - 60, 10**6)
+        snap = self.snap()
+        lines = self.screen(snap)
+        self.assertIn("$4.00", next(l for l in lines if "claude-opus-5-6" in l))
+        self.assertEqual(snap["usd_7d"], 6.0)
+        self.assertIn("$6.00 ", lines[1])
+        self.assertNotIn("$6.00+", lines[1])
+        self.assertNotIn(self.NOTE, "".join(lines))
+
+    def test_AGENTS_601_S2_unpriced_usage_is_marked(self):
+        self.use("claude-sonnet-5-5", NOW - 60, 10**6)
+        self.use("no-price", NOW - 3 * 86400, 1200000)  # in 7d, not today
+        snap = self.snap()
+        for cols in (54, 94, 118):
+            with self.subTest(cols=cols):
+                week, today = self.screen(snap, "7d", cols), self.screen(snap, "today", cols)
+                self.assertIn("$2.00+ ", "".join(week[:2]))
+                self.assertEqual(sum("+ 1.2M " + self.NOTE in l for l in week), 1)
+                self.assertIn("$2.00 ", "".join(today[:2]))
+                self.assertNotIn("$2.00+", "".join(today))
+                self.assertNotIn(self.NOTE, "".join(today))
+                self.assertTrue(all(ui.width(l) == cols for l in week + today))
+                self.assertNotIn(self.NOTE, "".join(self.screen(snap, "7d", cols, view="usage")))
+        self.use("no-price", NOW - 60, 500)
+        today = self.screen(self.snap(), "today")
+        self.assertIn("$2.00+ ", today[1])
+        self.assertIn("+ 500 " + self.NOTE, "".join(today))
+
+    def test_AGENTS_601_S2_short_screen_keeps_selection_and_note(self):
+        for i in range(8):
+            self.use("no-price-%d" % i, NOW - 60, 1000 - i)
+        snap, st = self.snap(), ui.new_state("models")
+        for i in range(8):
+            lines = text(st, snap, 54, 12)
+            sel = [l for l in ui.frame(st, snap, 54, 12) if any("@sel" in s for _, s in l)]
+            self.assertEqual(len(lines), 12)
+            self.assertIn("no-price-%d" % i, "".join(t for t, _ in sel[0]))
+            self.assertEqual(sum("no-price-" in l for l in lines), 3)
+            self.assertIn(self.NOTE, lines[-3])
+            st = press(st, snap, "j")
+
+    def test_AGENTS_601_S3_estimate_needs_a_price(self):
+        self.quota(NOW - 400, 10.0)
+        self.quota(NOW - 30, 20.0)
+        self.use("no-price", NOW - 60, 10**6)
+        points = [(NOW - 400, 10.0), (NOW - 30, 20.0)]
+        self.assertIsNone(watchdog.estimate_full(self.conn, self.pricing, "cc", points))
+        self.assertIsNone(watchdog.week_estimates(self.conn, self.pricing, "cc")[0][2])
+        snap = self.snap()
+        self.assertIsNone(snap["agents"][0]["windows"][0]["est_full_usd"])
+        row = next(l for l in self.screen(snap, view="usage") if "Claude-Code" in l)
+        self.assertEqual(row.strip("│").split()[-1], "-")
+        self.assertNotIn("$0.00", row)
+        day = watchdog.datetime.fromtimestamp
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            watchdog.report(self.conn, self.pricing, day(NOW - 86400), day(NOW + 86400))
+        self.assertIn("(b) Capacity estimate", out.getvalue())
+        self.use("claude-sonnet-5-5", NOW - 60, 10**6)  # partly priced: as before
+        self.assertEqual(watchdog.estimate_full(self.conn, self.pricing, "cc", points), 20.0)
+
+
 PRICING = {"gpt-test": {"input": 5, "cache_read": 0, "output": 0}}
 
 

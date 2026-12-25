@@ -23,6 +23,8 @@ python3 watchdog.py top --snapshot FILE      # use a saved `snapshot --json` fil
 | `?` | help |
 | `q` `Ctrl+C` | quit |
 
+A `+` after the header total (`$12.34+`) means some tokens in the period have no price in `pricing.json` and are not in the total; the models view shows how many.
+
 Commands start with `:`. A prefix is enough and `Tab` completes it: `:usage` `:models` `:tickets` `:help` `:today` `:7d`.
 
 Other subcommands: `python3 watchdog.py --help`.
