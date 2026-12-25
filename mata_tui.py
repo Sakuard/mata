@@ -231,8 +231,17 @@ def usage_items(snap):
     return out
 
 
+def period_models(snap, period):
+    return snap.get("models_7d" if period == "7d" else "models_today", [])
+
+
+def unpriced_tokens(snap, period):
+    """Tokens of the period that have no price, so the total leaves them out."""
+    return sum(r.get("unknown_tokens") or 0 for r in period_models(snap, period)) if snap else 0
+
+
 def model_items(snap, period, agent=None):
-    rows = snap.get("models_7d" if period == "7d" else "models_today", [])
+    rows = period_models(snap, period)
     total = sum(r["usd"] or 0 for r in rows)
     return [{"key": (r["agent"], r["model"]), "agent": r["agent"], "title": r["model"],
              "model": r["model"], "provider": r.get("provider") or "unknown",
@@ -411,6 +420,7 @@ def header(state, snap, cols, host):
     pct = dict.fromkeys(AGENTS, "--")
     if snap is not None:
         total = usd_text(snap.get("usd_7d" if period == "7d" else "usd_today"))
+        total += "+" * (unpriced_tokens(snap, period) > 0)
         stamp = snap["generated_at"][11:19]
         for ag in snap.get("agents", []):
             w = quota_window(ag["windows"], 10080)
@@ -727,6 +737,13 @@ def body_lines(state, snap, cols, room):
         lines = text_lines(state, snap, v, cols)
         top = min(v["idx"], max(0, len(lines) - room))
         return title, None, [(l, False) for l in lines[top:top + room]]
+    note = []
+    if v["view"] == "models":
+        n = unpriced_tokens(snap, state["period"])
+        if n:  # stays below the rows, which scroll in the room that is left
+            note = [([(" + %s tokens have no price, not in total" % token_text(n, 6), "amber")],
+                     False)]
+            room -= 1
     if v["view"] == "usage":
         head, blocks = usage_view(items, cols)
     elif v["view"] == "models":
@@ -737,7 +754,7 @@ def body_lines(state, snap, cols, room):
         head, blocks = runs_view(items, cols, state["sort"], snap)
     if not blocks:
         msg = "loading…" if snap is None else "no match" if v["filter"] else "no data"
-        return title, head, [([(" " + msg, "dim")], False)]
+        return title, head, [([(" " + msg, "dim")], False)] + note
     sel, lines, at = selected(v, items), [], (0, 0)
     for i, (rows, extra) in enumerate(blocks):
         if i == sel:
@@ -745,7 +762,7 @@ def body_lines(state, snap, cols, room):
         lines += [(l, i == sel) for l in rows] + [(l, False) for l in extra]
     # Scroll position follows from the selection alone: keep it near the middle.
     top = max(0, min((at[0] + at[1] - room) // 2, len(lines) - room))
-    return title, head, lines[top:top + room]
+    return title, head, lines[top:top + room] + note
 
 
 def framed(line, cols, is_sel=False):

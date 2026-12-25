@@ -1104,14 +1104,15 @@ def segments(points):
 
 
 def estimate_full(conn, pricing, agent, points):
-    """est full USD from the newest segment with enough Δ%, else None."""
+    """est full USD from the newest segment with enough Δ%, else None. Also None when that
+    segment has only unpriced usage."""
     for seg in reversed(segments(points)):
         dp = seg[-1][1] - seg[0][1]
         if dp >= min_delta(agent):
             a = aggregate(rows_between(conn, "agent=? AND ts > ? AND ts <= ?",
                                        (agent, seg[0][0], seg[-1][0])),
                           pricing, lambda r: 0).get(0, EMPTY())
-            return a["usd"] * 100.0 / dp
+            return None if a["unknown"] and not a["usd"] else a["usd"] * 100.0 / dp
     return None
 
 

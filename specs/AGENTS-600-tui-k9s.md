@@ -368,6 +368,7 @@ COMMANDS = ["usage", "models", "tickets", "help", "today", "7d"]
 13. 篩選與選取位置屬於各層畫面：進入下一層時篩選是空的，`Esc` 返回後恢復上一層的篩選與選取列。
 14. 從 `ticket-detail` 開啟的 describe 多一個 `Effort` 欄位。
 15. `--show-3p` 時，agy `3p-*` 額度是獨立的一組，VENDOR 顯示 `3p`。
+16. 顯示期間內有價格未知的 token 時，header 總額加上 `+`（`$12.34+`），models 內容區最後固定一行 `+ 1.2M tokens have no price, not in total`；沒有時畫面不變。
 
 ### BDD
 
