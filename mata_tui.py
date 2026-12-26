@@ -39,7 +39,7 @@ ALIASES = {"1d": "today", "?": "help", "q": "usage", "quota": "usage", "quotas":
 SORTS = ("cost", "tokens", "name")
 HELP_COMMANDS = ((":u :usage", "quota windows by provider"),
                  (":m :models", "tokens and cost by model"),
-                 (":t :tickets", "runs grouped by ticket"),
+                 (":t :tickets", "tickets › models › runs"),
                  (":h :help", "this page"),
                  (":7d", "period: last 7 days"),
                  (":today :1d", "period: today"),
@@ -251,7 +251,11 @@ def model_items(snap, period, agent=None):
             for r in rows if agent in (None, r["agent"])]
 
 
-def run_items(snap, period, ticket=None):
+def group_key(r):
+    return r["agent"], r["provider"], r["model"], r["effort"]
+
+
+def run_items(snap, period, ticket=None, group=None):
     """Highest cost first, whatever the sort order of the view."""
     p = "7d" if period == "7d" else "today"
     out = [{"key": r["id"], "agent": r["agent"], "title": r["model"], "model": r["model"],
@@ -259,7 +263,8 @@ def run_items(snap, period, ticket=None):
             "last_at": r["last_at"], "tokens": r["tokens_" + p], "usd": r["usd_" + p],
             "fields": (agent_name(r["agent"]), r["provider"], r["model"], r["ticket"])}
            for r in snap.get("runs", [])
-           if ticket in (None, r["ticket"]) and (p == "7d" or r["tokens_today"])]
+           if ticket in (None, r["ticket"]) and group in (None, group_key(r))
+           and (p == "7d" or r["tokens_today"])]
     return sorted(out, key=by_cost)
 
 
@@ -270,6 +275,18 @@ def by_cost(x):
 def known_sum(values):
     values = [v for v in values if v is not None]
     return sum(values) if values else None
+
+
+def group_items(snap, period, ticket):
+    """Runs of one ticket, one item per (agent, provider, model, effort)."""
+    groups = {}
+    for r in run_items(snap, period, ticket):
+        groups.setdefault(group_key(r), []).append(r)
+    return [{"key": k, "agent": k[0], "provider": k[1], "title": k[2], "model": k[2],
+             "effort": k[3], "runs": len(rs), "last_at": max(r["last_at"] for r in rs),
+             "tokens": sum(r["tokens"] for r in rs), "usd": known_sum(r["usd"] for r in rs),
+             "fields": (agent_name(k[0]), k[1], k[2], k[3])}
+            for k, rs in groups.items()]
 
 
 def ticket_items(snap, period):
@@ -294,7 +311,9 @@ def all_items(state, snap, v):
     elif v["view"] == "tickets":
         out = ticket_items(snap, state["period"])
     elif v["view"] == "ticket-detail":
-        out = run_items(snap, state["period"], v["ticket"])
+        out = group_items(snap, state["period"], v["ticket"])
+    elif v["view"] == "ticket-runs":
+        out = run_items(snap, state["period"], v["ticket"], v["group"])
     else:
         return []
     return sorted(out, key={"cost": by_cost, "tokens": lambda x: -x["tokens"],
@@ -367,6 +386,9 @@ def on_key(state, key, snap):
             st["stack"].append(new_view("models", agent=item["agent"]))
         elif key == "enter" and v["view"] == "tickets":
             st["stack"].append(new_view("ticket-detail", ticket=item["key"]))
+        elif key == "enter" and v["view"] == "ticket-detail":
+            st["stack"].append(new_view("ticket-runs", ticket=v["ticket"], group=item["key"],
+                                        model=item["model"]))
         else:
             st["stack"].append(new_view("describe", title=item["title"], source=dict(v)))
     return st, None
@@ -485,6 +507,7 @@ def prompt_line(state, cols):
 
 def crumbs(state, cols):
     names = [clean(v["ticket"] if v["view"] == "ticket-detail" else
+                   v["model"] if v["view"] == "ticket-runs" else
                    "desc:" + v["title"] if v["view"] == "describe" else v["view"])
              for v in state["stack"]]
     cut = False
@@ -556,6 +579,11 @@ TICKETS_STD = (("TICKET", 14, "L", 14), ("RUNS", 5, "R", 5), ("PROVIDERS", 24, "
                ("TOP MODEL", 16, "L", 16), ("TOKENS", 9, "R", 9), ("COST", 9, "R", 9))
 TICKETS_COMPACT = (("TICKET", 14, "L", 12), ("RUNS", 5, "R", 5), ("PROV", 13, "L", 8),
                    ("COST", 9, "R", 9))
+GROUPS_STD = (("AGENT", 13, "L", 13), ("PROVIDER", 11, "L", 11), ("MODEL", 18, "L", 18),
+              ("EFFORT", 7, "L", 7), ("RUNS", 5, "R", 5), ("LAST", 5, "L", 5),
+              ("TOKENS", 9, "R", 9), ("COST", 9, "R", 9))
+GROUPS_COMPACT = (("MODEL", 22, "L", 11), ("RUNS", 5, "R", 5), ("TOKENS", 9, "R", 9),
+                  ("COST", 9, "R", 9))
 RUNS_STD = (("TIME", 7, "L", 7), ("AGENT", 13, "L", 13), ("PROVIDER", 11, "L", 11),
             ("MODEL", 16, "L", 16), ("TOKENS", 10, "R", 10), ("COST", 9, "R", 9))
 RUNS_COMPACT = (("PROVIDER", 10, "L", 10), ("MODEL", 14, "L", 8), ("TOKENS", 8, "R", 8),
@@ -633,6 +661,24 @@ def run_time(snap, epoch):
     return d.strftime("%H:%M" if today else "%m/%d")
 
 
+def groups_view(items, cols, sort, snap):
+    std, c = layout(GROUPS_STD, GROUPS_COMPACT, cols)
+    blocks = []
+    for x in items:
+        name = (x["model"], model_colour(x["model"], x["provider"]))
+        runs = (x["runs"], "cyan")
+        cells = [(token_text(x["tokens"], 9), "dim"),
+                 (usd_text(x["usd"], 9), usd_style(x["usd"], "amber bold"))]
+        if std:
+            cells = [(agent_name(x["agent"]), agent_colour(x["agent"], x["provider"]) + " bold"),
+                     (x["provider"], "dim"), name, (x["effort"], "dim"), runs,
+                     (run_time(snap, x["last_at"]), "dim")] + cells
+        else:
+            cells = [name, runs] + cells
+        blocks.append(([table_row(c, cells)], []))
+    return table_head(c, sort), blocks
+
+
 def runs_view(items, cols, sort, snap):
     std, c = layout(RUNS_STD, RUNS_COMPACT, cols)
     blocks = []
@@ -674,10 +720,14 @@ def describe_pairs(state, snap, v):
                 ("Providers", x["providers"], "white"), ("Models", x["models"], "white")]
     out = [("Model", x["model"], model_colour(x["model"], x["provider"])),
            ("Agent", agent_name(x["agent"]), agent_colour(x["agent"], x["provider"])),
-           ("Provider", x["provider"], "white"),
-           ("Tokens", "%s (%s)" % (token_text(x["tokens"]), period), "white"),
+           ("Provider", x["provider"], "white")]
+    use = [("Tokens", "%s (%s)" % (token_text(x["tokens"]), period), "white"),
            ("Cost", "%s (%s)" % (usd_text(x["usd"]), period), "amber")]
-    return out + ([("Effort", x["effort"], "white")] if "effort" in x else [])
+    effort = [("Effort", x["effort"], "white")] if "effort" in x else []
+    if view == "ticket-detail":
+        return out + effort + [("Runs", x["runs"], "white"),
+                               ("Last", run_time(snap, x["last_at"]), "white")] + use
+    return out + use + effort
 
 
 def help_lines(cols):
@@ -709,7 +759,9 @@ def view_title(state, v, count, total, cols):
     if v["view"] == "tickets":
         return "tickets(%d/%d)[%s · ↵ drill]" % (count, total, period)
     if v["view"] == "ticket-detail":
-        return "runs(%d)[%s · esc back]" % (count, v["ticket"])
+        return "models(%d)[%s · esc back]" % (count, v["ticket"])
+    if v["view"] == "ticket-runs":
+        return "runs(%d)[%s · %s · esc back]" % (count, v["ticket"], v["model"])
     if v["view"] == "describe":
         return "describe(%s)" % v["title"]
     return "help[k9s commands & keybindings · esc/? close]" if wide else "help[esc/? close]"
@@ -750,6 +802,8 @@ def body_lines(state, snap, cols, room):
         head, blocks = models_view(items, cols, state["sort"])
     elif v["view"] == "tickets":
         head, blocks = tickets_view(items, cols, state["sort"])
+    elif v["view"] == "ticket-detail":
+        head, blocks = groups_view(items, cols, state["sort"], snap)
     else:
         head, blocks = runs_view(items, cols, state["sort"], snap)
     if not blocks:

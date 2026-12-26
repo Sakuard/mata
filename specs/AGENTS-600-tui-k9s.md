@@ -144,7 +144,7 @@ Render mutually exclusive states in priority order:
 ### 4.4 Zone 4: Bottom Breadcrumb & Contextual Hint Bar
 
 * Render every frame in `state.stack` left-to-right:
-  * Name mapping: `ticket-detail` → `<ticketId>` (e.g. `AGENTS-377`), `describe` → `desc:<title>`, otherwise `frame.view` (`usage`, `models`, `tickets`, `help`).
+  * Name mapping: `ticket-detail` → `<ticketId>` (e.g. `AGENTS-377`), `ticket-runs` → `<model>`, `describe` → `desc:<title>`, otherwise `frame.view` (`usage`, `models`, `tickets`, `help`).
   * Separator between chips: `›` (`muted`).
   * Tail chip uses `crumb-active`; earlier chips use `crumb` (clickable if mouse support is enabled).
 * Append right-side contextual hint:
@@ -213,9 +213,19 @@ output  = color(filled, barColor) + color("░" * rem, muted)
 
 *Color rules:* `TICKET` → `white bold`; `RUNS` → `cyan`; `PROVIDERS` & `TOKENS` → `dim`; `TOP MODEL` → top run's model color; `COST` → `amber bold`.
 
-### 5.4 View: `ticket-detail` (Runs Inside Selected Ticket)
+### 5.4 View: `ticket-detail` (Models Inside Selected Ticket)
 
-* **Frame Title**: `runs(<count>)[<ticketId> · esc back]`
+* **Frame Title**: `models(<count>)[<ticketId> · esc back]`
+* **Aggregation Rule**: one row per (agent, provider, model, effort). `LAST` is the time of the newest run; `TOKENS` and `COST` are sums for the shown period; `COST` is `-` when no run has a price.
+
+| Mode | Column Layout | Total Visible Width |
+| :--- | :--- | :--- |
+| **Compact (`<= 58`)** | `MODEL(22,L)` · `RUNS(5,R)` · `TOKENS(9,R)` · `COST(9,R)` | `49` cells |
+| **Standard / Wide (`> 58`)** | `AGENT(13,L)` · `PROVIDER(11,L)` · `MODEL(18,L)` · `EFFORT(7,L)` · `RUNS(5,R)` · `LAST(5,L)` · `TOKENS(9,R)` · `COST(9,R)` | `85` cells |
+
+### 5.4.1 View: `ticket-runs` (Runs of the Selected Row of `ticket-detail`)
+
+* **Frame Title**: `runs(<count>)[<ticketId> · <model> · esc back]`
 
 | Mode | Column Layout | Total Visible Width |
 | :--- | :--- | :--- |
@@ -229,7 +239,8 @@ output  = color(filled, barColor) + color("░" * rem, muted)
 * **Fields by Parent View**:
   * From `usage`: `Agent`, `Provider`, `As Of`, `5h Usage`, `7d Usage`, `Reset Credits`
   * From `tickets`: `Ticket`, `Total Runs`, `7d Cost`, `Today Cost`, `Providers`, `Models`
-  * From `models` / `ticket-detail`: `Model`, `Agent`, `Provider`, `Tokens`, `Cost`
+  * From `ticket-detail`: `Model`, `Agent`, `Provider`, `Effort`, `Runs`, `Last`, `Tokens`, `Cost`
+  * From `models` / `ticket-runs`: `Model`, `Agent`, `Provider`, `Tokens`, `Cost`
 
 ### 5.6 View: `help` (K9s `?` / `:h` / `:help` Cheat Sheet)
 
@@ -250,12 +261,14 @@ output  = color(filled, barColor) + color("░" * rem, muted)
 ### 6.1 Navigation Stack State
 
 ```ts
-type ViewName = "usage" | "models" | "tickets" | "ticket-detail" | "describe" | "help";
+type ViewName = "usage" | "models" | "tickets" | "ticket-detail" | "ticket-runs" | "describe" | "help";
 
 interface Frame {
   view: ViewName;
   filterAgent?: string; // when drilling from usage -> models
-  ticketId?: string;    // when drilling from tickets -> ticket-detail
+  ticketId?: string;    // when drilling from tickets -> ticket-detail -> ticket-runs
+  group?: [string, string, string, string]; // ticket-runs: agent, provider, model, effort
+  model?: string;       // ticket-runs: name in the title and breadcrumb
   title?: string;       // for describe
   lines?: Array<{ k: string; v: string; cls?: string }>;
 }
@@ -314,7 +327,7 @@ COMMANDS = ["usage", "models", "tickets", "help", "today", "7d"]
 | :--- | :--- |
 | `j` / `↓` | Move selection cursor down (stops at the last row) |
 | `k` / `↑` | Move selection cursor up (stops at the first row) |
-| `Enter` | Drill down: `usage` → `models(filterAgent)`, `tickets` → `ticket-detail(ticketId)`, `models`/`ticket-detail` → `describe` |
+| `Enter` | Drill down: `usage` → `models(filterAgent)`, `tickets` → `ticket-detail(ticketId)` → `ticket-runs(group)`, `models`/`ticket-runs` → `describe` |
 | `Esc` | Priority chain: (1) close active prompt → (2) clear active `/filter` → (3) pop `state.stack` (no-op if depth == 1) |
 | `:` | Open command prompt with prefix/Tab ghost autocomplete |
 | `/` | Open live fuzzy filter prompt (matches agent, provider, model, ticket ID) |
@@ -345,7 +358,7 @@ COMMANDS = ["usage", "models", "tickets", "help", "today", "7d"]
 * \[ \] Selected row reverse-video (`#264f78` bg / `#ffffff` fg) stays strictly inside `│ ... │` borders.
 * \[ \] `:u` + `Enter`, `:u` + `Tab` + `Enter`, and `:usage` + `Enter` all switch to `usage` (same prefix/Tab logic for `:m`, `:t`, `:h`, `:7d`, `:today`).
 * \[ \] Pressing `?` or running `:h` opens the Help view; pressing `?` or `Esc` closes it back to the previous view.
-* \[ \] `tickets` groups duplicate ticket IDs into 1 row with run counts; pressing `Enter` drills into individual runs and `Esc` pops back.
+* \[ \] `tickets` groups duplicate ticket IDs into 1 row with run counts; pressing `Enter` drills into its models, then into the runs of one model, and `Esc` pops back.
 
 ---
 
@@ -366,7 +379,7 @@ COMMANDS = ["usage", "models", "tickets", "help", "today", "7d"]
 11. `/` 在單一欄位內做不分大小寫的子序列比對。
 12. 不支援滑鼠。
 13. 篩選與選取位置屬於各層畫面：進入下一層時篩選是空的，`Esc` 返回後恢復上一層的篩選與選取列。
-14. 從 `ticket-detail` 開啟的 describe 多一個 `Effort` 欄位。
+14. 從 `ticket-runs` 開啟的 describe 多一個 `Effort` 欄位。
 15. `--show-3p` 時，agy `3p-*` 額度是獨立的一組，VENDOR 顯示 `3p`。
 16. 顯示期間內有價格未知的 token 時，header 總額加上 `+`（`$12.34+`），models 內容區最後固定一行 `+ 1.2M tokens have no price, not in total`；沒有時畫面不變。
 
@@ -398,7 +411,7 @@ COMMANDS = ["usage", "models", "tickets", "help", "today", "7d"]
 - S5：ticket 分組與進入
   GIVEN: 同一 ticket 有多個 run
   WHEN: 在 tickets 選取該 ticket 並按 Enter
-  THEN: tickets 每個 ticket 只有一列並顯示 run 數，Enter 後列出各個 run
+  THEN: tickets 每個 ticket 只有一列並顯示 run 數，Enter 後依 model 分組列出，再按 Enter 列出該組的各個 run
   AND: Esc 返回同一個選取列
 
 - S6：help 開關

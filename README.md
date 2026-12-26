@@ -15,7 +15,7 @@ python3 watchdog.py top --snapshot FILE      # use a saved `snapshot --json` fil
 | Key | Action |
 | --- | --- |
 | `j` `k` `↓` `↑` | move |
-| `Enter` / `Esc` | drill down / back |
+| `Enter` / `Esc` | drill down / back (tickets: ticket › models › runs) |
 | `d` | describe the selected row |
 | `1` `2` `3` | usage / models / tickets |
 | `/` | filter |
