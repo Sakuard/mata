@@ -93,9 +93,9 @@ def typed(s):
 
 STATES = {  # name: keys from the start view
     "usage": (), "models": ("2",), "models-drilled": ("enter",), "tickets": ("3",),
-    "ticket-detail": ("3", "enter"), "help": ("?",), "describe-usage": ("d",),
+    "ticket-detail": ("3", "enter"), "ticket-runs": ("3", "enter", "enter"), "help": ("?",), "describe-usage": ("d",),
     "describe-model": ("2", "d"), "describe-ticket": ("3", "d"),
-    "describe-run": ("3", "enter", "d"), "command": (":", "m"), "command-empty": (":",),
+    "describe-group": ("3", "enter", "d"), "describe-run": ("3", "enter", "enter", "d"), "command": (":", "m"), "command-empty": (":",),
     "filter": ("/", "c"), "filter-on": ("3", "/", "d", "e", "enter"),
     "status": (":", "z", "z", "enter")}
 
@@ -212,10 +212,12 @@ class Pure(unittest.TestCase):
         st = press(st, self.s, "j")
         inside = press(st, self.s, "enter")
         lines = text(inside, self.s)
-        self.assertIn("runs(1)[DEMO-2 · esc back]", lines[4])
+        self.assertIn("models(1)[DEMO-2 · esc back]", lines[4])
         self.assertIn(" DEMO-2 ", lines[-1])
-        runs = text(press(ui.new_state(), self.s, "3", "enter"), self.s)
-        self.assertEqual([l.strip("│").split()[0] for l in runs[6:9]], ["22:30", "12/09", "12/09"])
+        rows = text(press(ui.new_state(), self.s, "3", "enter"), self.s)
+        self.assertEqual([l.strip("│").split()[5] for l in rows[6:9]], ["22:30", "12/09", "12/09"])
+        runs = text(press(inside, self.s, "enter"), self.s)
+        self.assertEqual(runs[6].strip("│").split()[0], "22:30")
         self.assertEqual(press(inside, self.s, "j", "esc"), st)
 
     def test_AGENTS_600_period_and_sort(self):
@@ -337,7 +339,10 @@ class Pure(unittest.TestCase):
                           for i in range(40)]
         self.s["runs"] += [a_run(100 + i, "DEMO-0", "cc", "anthropic", "claude-opus-5-5", 1000, 50.0 - i)
                            for i in range(29)]
-        for name, n, keys in (("tickets", 40, ("3",)), ("ticket-detail", 30, ("3", "enter"))):
+        self.s["runs"] += [a_run(200 + i, "DEMO-0", "cc", "anthropic", "model-%d" % i, 1000, 9.0)
+                           for i in range(29)]
+        for name, n, keys in (("tickets", 40, ("3",)), ("ticket-detail", 30, ("3", "enter")),
+                              ("ticket-runs", 30, ("3", "enter", "enter"))):
             st = press(ui.new_state(), self.s, *keys)
             self.assertEqual(view_of(st), name)
             yield name, n, st
@@ -366,6 +371,103 @@ class Pure(unittest.TestCase):
                     self.assertEqual(self.index(after), 0)
                     self.assertEqual(ui.frame(after, self.s, 94, 16), ui.frame(st, self.s, 94, 16))
                     self.assertEqual(self.index(press(after, self.s, "j")), 1)
+
+    def grouped(self, *keys, name="claude-opus-5-5"):
+        """DEMO-1 opened: 3 low runs and 1 high run of one model, 2 unpriced runs of another."""
+        self.s["runs"] = [a_run(1, "DEMO-1", "cc", "anthropic", name, 5000000, 9.5, True),
+                          a_run(2, "DEMO-1", "cc", "anthropic", name, 300000, 1.25),
+                          a_run(3, "DEMO-1", "cc", "anthropic", name, 200000, 0.5, True),
+                          dict(a_run(4, "DEMO-1", "cc", "anthropic", name, 80000, 2.0), effort="high"),
+                          a_run(5, "DEMO-1", "cx", "strata", "qwen4-local", 40000, None),
+                          a_run(6, "DEMO-1", "cx", "strata", "qwen4-local", 2000, None),
+                          a_run(7, "DEMO-2", "cc", "anthropic", name, 7000000, 30.0)]
+        return press(ui.new_state(), self.s, "3", "j", "enter", *keys)
+
+    def cells(self, state, cols=94):
+        lines = text(state, self.s, cols)
+        end = next(i for i, l in enumerate(lines) if l.startswith("╰"))
+        return [l.strip("│").split() for l in lines[5:end] if l.strip("│ ")]
+
+    def test_AGENTS_607_S1_one_row_per_model(self):
+        st = self.grouped()
+        self.assertIn("╭── models(3)[DEMO-1 · esc back]", text(st, self.s)[4])
+        self.assertEqual(self.cells(st), [
+            ["AGENT", "PROVIDER", "MODEL", "EFFORT", "RUNS", "LAST", "TOKENS", "COST↓"],
+            ["Claude-Code", "anthropic", "claude-opus-5-5", "low", "3", "22:30", "5500.0k", "$11.25"],
+            ["Claude-Code", "anthropic", "claude-opus-5-5", "high", "1", "12/09", "80.0k", "$2.00"],
+            ["Codex", "strata", "qwen4-local", "low", "2", "12/09", "42.0k", "-"]])
+        self.assertEqual(self.cells(st, 54)[:2], [["MODEL", "RUNS", "TOKENS", "COST↓"],
+                                                  ["claude-opus-5-5", "3", "5500.0k", "$11.25"]])
+
+    def test_AGENTS_607_S1_sums_equal_the_runs(self):
+        for keys in ((), ("t",)):
+            st = self.grouped(*keys)
+            groups = ui.view_items(st, self.s, st["stack"][-1])
+            runs = ui.run_items(self.s, st["period"], "DEMO-1")
+            self.assertEqual(sum(g["runs"] for g in groups), len(runs))
+            self.assertEqual(sum(g["tokens"] for g in groups), sum(r["tokens"] for r in runs))
+            self.assertAlmostEqual(sum(g["usd"] or 0 for g in groups),
+                                   sum(r["usd"] or 0 for r in runs))
+        self.assertEqual(self.cells(st)[1:], [["Claude-Code", "anthropic", "claude-opus-5-5", "low",
+                                              "2", "22:30", "2600.0k", "$5.00"]])
+
+    def test_AGENTS_607_S1_describe_group(self):
+        lines = text(self.grouped("d"), self.s)
+        pairs = [l.strip("│").split(None, 1) for l in lines[5:] if l.startswith("│") and l.strip("│ ")]
+        self.assertEqual([(k, v.strip()) for k, v in pairs], [
+            ("Model", "claude-opus-5-5"), ("Agent", "Claude-Code"), ("Provider", "anthropic"),
+            ("Effort", "low"), ("Runs", "3"), ("Last", "22:30"), ("Tokens", "5500.0k (7d)"),
+            ("Cost", "$11.25 (7d)")])
+
+    def test_AGENTS_607_S1_sort_and_filter(self):
+        st = self.grouped("s", "s")
+        self.assertIn("MODEL↓", text(st, self.s)[5])
+        st = self.grouped("/", *"high", "enter")
+        self.assertEqual([r[3] for r in self.cells(st)[1:]], ["high"])
+        self.assertIn("claude-opus-5-5", text(press(st, self.s, "enter"), self.s)[4])
+        self.assertEqual(press(st, self.s, "enter", "esc")["stack"][-1]["filter"], "high")
+
+    def test_AGENTS_607_S2_enter_lists_only_the_group(self):
+        def ids(state):
+            return [r["key"] for r in ui.view_items(state, self.s, state["stack"][-1])]
+        st = self.grouped("enter")
+        self.assertEqual(view_of(st), "ticket-runs")
+        self.assertEqual(ids(st), ["run1", "run2", "run3"])
+        self.assertEqual(ids(self.grouped("j", "enter")), ["run4"])
+        self.assertEqual(ids(self.grouped("j", "j", "enter")), ["run5", "run6"])
+        self.assertIn("╭── runs(3)[DEMO-1 · claude-opus-5-5 · esc back]", text(st, self.s)[4])
+        self.assertEqual(self.cells(st)[0], ["TIME", "AGENT", "PROVIDER", "MODEL", "TOKENS", "COST↓"])
+        self.assertTrue(text(st, self.s)[-1].startswith(" tickets › DEMO-1 › claude-opus-5-5 "))
+        self.assertEqual(ids(press(st, self.s, "t")), ["run1", "run3"])
+        self.assertEqual(ids(press(st, self.s, "/", *"zzz")), [])
+        self.assertEqual(ui.on_key(st, "r", self.s)[1], "refresh")
+        for key in ("enter", "d"):
+            run = press(st, self.s, "j", key)
+            self.assertEqual(view_of(run), "describe")
+            self.assertIn("$1.25 (7d)", "".join(text(run, self.s)))
+
+    def test_AGENTS_607_S2_esc_keeps_the_selection(self):
+        st = self.grouped("j")
+        back = press(st, self.s, "enter", "j", "esc")
+        self.assertEqual(back, st)
+        sel = [l for l in ui.frame(back, self.s, 94, 30) if any("@sel" in s for _, s in l)]
+        self.assertEqual(len(sel), 1)
+        self.assertIn(" high ", "".join(t for t, _ in sel[0]))
+
+    def test_AGENTS_607_S3_unpriced_group(self):
+        for keys in ((), ("d",)):
+            lines = text(self.grouped("j", "j", *keys), self.s)
+            row = next(l for l in lines if ("Cost" if keys else "qwen4-local") in l)
+            self.assertEqual(row.strip("│").split()[1 if keys else -1], "-")
+            self.assertNotIn("$0.00", "".join(lines[5:]))
+
+    def test_AGENTS_607_exact_width_with_long_model_names(self):
+        for name in ("claude-opus-5-5-" + "x" * 90, "模型名稱" * 20):
+            for keys in ((), ("enter",)):
+                st = self.grouped(*keys, name=name)
+                for cols in (54, 94, 118):
+                    with self.subTest(name=name, keys=keys, cols=cols):
+                        self.assertFrame(text(st, self.s, cols), cols)
 
     def test_AGENTS_600_colours(self):
         self.assertEqual(ui.colour_mode({"NO_COLOR": "1", "COLORTERM": "truecolor"}), "none")
@@ -751,7 +853,8 @@ class RealTerminal(Cli):
                 t.wait("Claude-Code")
                 self.assertTrue(t.screen.alt)
                 self.assertFalse(t.screen.cursor)
-                for keys, want in ((b"3", "tickets(3/3)"), (b"\x1b[B\r", "runs(1)[DEMO-2"),
+                for keys, want in ((b"3", "tickets(3/3)"), (b"\x1b[B\r", "models(1)[DEMO-2"),
+                                   (b"\r", "runs(1)[DEMO-2"), (b"\x1b", "models(1)[DEMO-2"),
                                    (b"\x1b", "tickets(3/3)"), (b":m\r", "models(5)[7d]"),
                                    (b"?", "help["), (b"\x1b", "models(5)[7d]"),
                                    (b":u\t\r", "usage(3)["), (b"d", "describe(Claude-Code)")):
