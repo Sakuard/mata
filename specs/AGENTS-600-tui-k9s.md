@@ -312,8 +312,8 @@ COMMANDS = ["usage", "models", "tickets", "help", "today", "7d"]
 
 | Key | Action |
 | :--- | :--- |
-| `j` / `↓` | Move selection cursor down (wrap-around modulo row count) |
-| `k` / `↑` | Move selection cursor up (wrap-around modulo row count) |
+| `j` / `↓` | Move selection cursor down (stops at the last row) |
+| `k` / `↑` | Move selection cursor up (stops at the first row) |
 | `Enter` | Drill down: `usage` → `models(filterAgent)`, `tickets` → `ticket-detail(ticketId)`, `models`/`ticket-detail` → `describe` |
 | `Esc` | Priority chain: (1) close active prompt → (2) clear active `/filter` → (3) pop `state.stack` (no-op if depth == 1) |
 | `:` | Open command prompt with prefix/Tab ghost autocomplete |

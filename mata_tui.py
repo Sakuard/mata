@@ -333,7 +333,7 @@ def on_key(state, key, snap):
             end = len(text_lines(st, snap, v, cols)) - body_room(v, rows)
             v["idx"] = max(0, min(v["idx"] + step, end))  # scroll
         elif items:
-            v["idx"] = (selected(v, items) + step) % len(items)
+            v["idx"] = max(0, min(selected(v, items) + step, len(items) - 1))
             v["key"] = items[v["idx"]]["key"]
     elif key == "esc":
         if v["filter"]:
