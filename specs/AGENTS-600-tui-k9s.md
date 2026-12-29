@@ -14,7 +14,7 @@ The TUI **must** render strictly within a standard monospace character-cell grid
 | **Zero Line Wrap / Clipping** | Every rendered row must have exact visible display width `<= cols`. Never allow terminal soft-wrapping to corrupt box borders. |
 | **Display Width Math** | Measure visible width using Unicode East Asian Width (`runewidth` in Go, `unicode-width` in Rust, `wcwidth` in Python), stripping ANSI escape sequences before padding/truncation. |
 | **Truncation** | `trunc(s, w)`: if `width(s) <= w`, return `s`; if `w == 1`, return `…`; otherwise return prefix fitting `w - 1` cells + `…`. |
-| **Selection Highlight** | Reverse-video row selection highlights **only** the `cols - 2` inner cells between `│` and `│`. Never color the left/right box-drawing border glyphs. |
+| **Selection Highlight** | Row selection (`▌` marker + subtle background, see `AGENTS-627-tui-selected-row.md`) highlights **only** the `cols - 2` inner cells between `│` and `│`. Never color the left/right box-drawing border glyphs. |
 | **Window Normalization** | Normalize all provider window labels (`5h`, `gemini-5h` → `5h`; `week`, `gemini-weekly` → `7d`) to fixed 2-char labels so progress bars align vertically across all providers. |
 
 ---
@@ -41,7 +41,7 @@ Use 24-bit TrueColor SGR sequences (`\x1b[38;2;R;G;Bm` for foreground, `\x1b[48;
 | :--- | :--- | :--- | :--- | :--- |
 | `term-bg` | `#0b0e14` | `11, 14, 20` | `233` (or terminal default) | Primary PTY background canvas |
 | `fg` | `#d9e0ee` | `217, 224, 238` | `253` | Default body text |
-| `white` | `#ffffff` | `255, 255, 255` | `231` | Bold titles, active numbers, cost figures, selected-row text |
+| `white` | `#ffffff` | `255, 255, 255` | `231` | Bold titles, active numbers, cost figures |
 | `dim` | `#6c768d` | `108, 118, 141` | `243` | Header labels (`Context:`, `Window:`, `Usage:`), vendor names, reset timers, keybinding labels, ghost autocomplete suffix |
 | `muted` | `#434c5e` | `67, 76, 94` | `239` | Unfilled bar track (`░`), `$0.00` zero-cost cells, `@HH:MM:SS` timestamp, breadcrumb separator (`›`), footer hint boilerplate |
 | `border` | `#2e374a` | `46, 55, 74` | `237` | Inactive frame borders (if multi-pane in future) |
@@ -63,7 +63,7 @@ Use 24-bit TrueColor SGR sequences (`\x1b[38;2;R;G;Bm` for foreground, `\x1b[48;
 
 | Component | Background Hex | Foreground Hex | Style | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **Selected Table Row** | `#264f78` (`38, 79, 120`) | `#ffffff` (`255, 255, 255`) | Preserve bold on bold cells | Applied strictly to the `inner` (`cols - 2`) region; overrides all inner span foregrounds to `#ffffff` |
+| **Selected Table Row** | `#161d2b` (`22, 29, 43`), 256-color `234` | Unchanged | Preserve bold on bold cells | Applied strictly to the `inner` (`cols - 2`) region; cell `0` becomes `▌` in the row accent color. See `AGENTS-627-tui-selected-row.md` |
 | **Breadcrumb (Inactive)** | `#1b3a4b` (`27, 58, 75`) | `#7ee3f2` (`126, 227, 242`) | Bold | Format: `<name>` (1 leading + 1 trailing space) |
 | **Breadcrumb (Active / Tail)** | `#56b6c2` (`86, 182, 194`) | `#0b0e14` (`11, 14, 20`) | Bold | Last item in navigation stack |
 | **Prompt Bar (`:` / `/`)** | `#121826` (`18, 24, 38`) | `#ffffff` (`255, 255, 255`) | Regular (prefix Bold) | Full width of terminal row; ghost suggestion in `#6c768d` |
@@ -355,7 +355,7 @@ COMMANDS = ["usage", "models", "tickets", "help", "today", "7d"]
 * \[ \] Header shows `claude:<p>%  codex:<p>%  gemini:<p>%` (never `C:` / `X:` / `A:`).
 * \[ \] At `54 cols` (mobile SSH), header wraps cleanly to 3 lines with zero horizontal overflow or broken `╭─╮│╰─╯` borders.
 * \[ \] At `94 cols` and `118 cols`, all 3 header right-column keybinding groups align on the exact same column.
-* \[ \] Selected row reverse-video (`#264f78` bg / `#ffffff` fg) stays strictly inside `│ ... │` borders.
+* \[ \] Selected row (`▌` marker + `#161d2b` bg, text colors unchanged; see `AGENTS-627-tui-selected-row.md`) stays strictly inside `│ ... │` borders.
 * \[ \] `:u` + `Enter`, `:u` + `Tab` + `Enter`, and `:usage` + `Enter` all switch to `usage` (same prefix/Tab logic for `:m`, `:t`, `:h`, `:7d`, `:today`).
 * \[ \] Pressing `?` or running `:h` opens the Help view; pressing `?` or `Esc` closes it back to the previous view.
 * \[ \] `tickets` groups duplicate ticket IDs into 1 row with run counts; pressing `Enter` drills into its models, then into the runs of one model, and `Esc` pops back.
@@ -366,7 +366,7 @@ COMMANDS = ["usage", "models", "tickets", "help", "today", "7d"]
 
 與前面章節衝突時，以本節為準。
 
-1. 只用 Python 標準函式庫。TUI 在 `mata_tui.py`：純函式（按鍵 → 狀態、狀態＋資料＋尺寸 → 畫面列）與終端 I/O 分開，不用 curses。`COLORTERM` 是 truecolor/24bit 時用 24-bit，其他用 256 色；有 `NO_COLOR` 時不輸出顏色，選取列改用反白屬性。
+1. 只用 Python 標準函式庫。TUI 在 `mata_tui.py`：純函式（按鍵 → 狀態、狀態＋資料＋尺寸 → 畫面列）與終端 I/O 分開，不用 curses。`COLORTERM` 是 truecolor/24bit 時用 24-bit，其他用 256 色；有 `NO_COLOR` 時不輸出顏色，選取列改用 `▸`／`│` 標記，不反白（見 `AGENTS-627-tui-selected-row.md`）。
 2. `mata` 不加子命令即開啟 TUI；`mata top` 與原有參數保留。`top --once` 印出純文字畫面，可加 `--view usage|models|tickets|help`；`--snapshot` 也可用於互動模式。
 3. `(bold-creek)` 是範例，實際顯示本機短主機名稱，過長則截斷。
 4. Header 百分比取主要 bucket 的 7d window；沒有資料顯示 `--`。

@@ -266,7 +266,8 @@ class Pure(unittest.TestCase):
                 self.assertEqual(len(sel), n)
                 for l in sel:
                     self.assertEqual((l[0], l[-1]), (("│", "border"), ("│", "border")))
-                    self.assertTrue(all("@sel" in s and s.startswith("white") for _, s in l[1:-1]))
+                    self.assertTrue(all("@sel" in s for _, s in l[1:-1]))
+                    self.assertGreater(len({s.split()[0] for _, s in l[2:-1]}), 1)  # own colours
                     self.assertEqual(ui.line_width(l[1:-1]), cols - 2)
 
     def test_AGENTS_600_S9_every_width(self):
@@ -469,12 +470,124 @@ class Pure(unittest.TestCase):
                     with self.subTest(name=name, keys=keys, cols=cols):
                         self.assertFrame(text(st, self.s, cols), cols)
 
+    SEL_BG = {"24bit": ";48;2;22;29;43", "256": ";48;5;234"}
+    ACCENT = {"24bit": {"coral": "38;2;229;122;85", "amber": "38;2;234;177;84",
+                        "teal": "38;2;56;201;168", "blue": "38;2;97;175;239",
+                        "violet": "38;2;198;120;221", "cyan": "38;2;86;182;194"},
+              "256": {"coral": "38;5;173", "amber": "38;5;215", "teal": "38;5;43",
+                      "blue": "38;5;75", "violet": "38;5;176", "cyan": "38;5;73"}}
+
+    def drawn(self, state, cols, mode):
+        """(cells, y of the selected lines): cells[y][x] is (character, SGR) from ansi()."""
+        lines = ui.frame(state, self.s, cols, 30)
+        screen = Screen(cols, 30)
+        for y, l in enumerate(lines):
+            screen.feed(("\x1b[%d;1H" % (y + 1) + ui.ansi(l, mode)).encode())
+        return screen.cells, [y for y, l in enumerate(lines) if any("@sel" in s for _, s in l)]
+
+    def selections(self):
+        """(view, row, state with the row selected, state with another row selected)."""
+        self.grouped()
+        for name, keys, n in (("usage", (), 3), ("models", ("2",), 5), ("tickets", ("3",), 2),
+                              ("ticket-detail", ("3", "j", "enter"), 3),
+                              ("ticket-runs", ("3", "j", "enter", "enter"), 3)):
+            st = press(ui.new_state(), self.s, *keys)
+            v = st["stack"][-1]
+            self.assertEqual((v["view"], len(ui.view_items(st, self.s, v))), (name, n))
+            for i in range(n):
+                yield (name, i, press(st, self.s, *["j"] * i),
+                       press(st, self.s, *["j"] * (0 if i else 1)))
+
+    def test_AGENTS_627_S1_text_keeps_its_colours(self):
+        for name, i, st, other in self.selections():
+            for cols in (54, 94, 118):
+                for mode in ("24bit", "256"):
+                    with self.subTest(view=name, row=i, cols=cols, mode=mode):
+                        cells, ys = self.drawn(st, cols, mode)
+                        before, _ = self.drawn(other, cols, mode)
+                        self.assertTrue(ys)
+                        for y in ys:
+                            now, old = ([(c, s.split(";48;")[0]) for c, s in r[y]]
+                                        for r in (cells, before))
+                            self.assertEqual(now[:1] + now[2:], old[:1] + old[2:])
+                        raw = "".join(ui.ansi(l, mode) for l in ui.frame(st, self.s, cols, 30))
+                        self.assertNotIn("48;2;38;79;120", raw)
+                        self.assertNotIn("48;5;24m", raw)
+
+    def test_AGENTS_627_S2_marker_has_the_accent_colour(self):
+        by_model = {"claude-opus": "coral", "claude-sonne": "amber", "gpt-6.1": "teal",
+                    "gemini-4": "blue", "qwen4": "violet"}
+        for name, i, st, _ in self.selections():
+            for cols in (54, 94, 118):
+                for mode in ("24bit", "256"):
+                    with self.subTest(view=name, row=i, cols=cols, mode=mode):
+                        cells, ys = self.drawn(st, cols, mode)
+                        row = "".join(c for c, _ in cells[ys[0]])
+                        want = (("coral", "teal", "blue")[i] if name == "usage" else
+                                "cyan" if name == "tickets" else
+                                next(c for m, c in by_model.items() if m in row))
+                        for y in ys:
+                            self.assertEqual(cells[y][1], (
+                                "▌", "0;" + self.ACCENT[mode][want] + self.SEL_BG[mode]))
+                        self.assertEqual(sum(r[1][0] == "▌" for r in cells), len(ys))
+
+    def test_AGENTS_627_S3_background_has_no_gaps(self):
+        for name, i, st, _ in self.selections():
+            for cols in (54, 94, 118):
+                for mode in ("24bit", "256"):
+                    with self.subTest(view=name, row=i, cols=cols, mode=mode):
+                        cells, ys = self.drawn(st, cols, mode)
+                        for y in ys:
+                            self.assertEqual([s.endswith(self.SEL_BG[mode]) for _, s in cells[y]],
+                                             [False] + [True] * (cols - 2) + [False])
+                            self.assertEqual((cells[y][0][0], cells[y][-1][0]), ("│", "│"))
+
+    def test_AGENTS_627_S4_both_usage_lines_are_marked(self):
+        bg = self.SEL_BG["24bit"]
+        for cols in (54, 94, 118):
+            with self.subTest(cols=cols):
+                cells, ys = self.drawn(ui.new_state(), cols, "24bit")
+                rows = ["".join(c for c, _ in cells[y]) for y in ys]
+                self.assertEqual(len(ys), 2)
+                self.assertIn(" 5h ", rows[0])
+                self.assertIn(" 7d ", rows[1])
+                for y in ys:
+                    self.assertEqual(cells[y][1][0], "▌")
+                    self.assertTrue(all(s.endswith(bg) for _, s in cells[y][1:-1]))
+                    self.assertEqual({s for c, s in cells[y] if c == "░"},
+                                     {"0;38;2;67;76;94" + bg})
+                # Codex has the reset credit line.
+                cells, ys = self.drawn(press(ui.new_state(), self.s, "j"), cols, "24bit")
+                credit = next(y for y, r in enumerate(cells) if any(c == "✦" for c, _ in r))
+                self.assertEqual(credit, ys[-1] + 1)
+                self.assertEqual(cells[credit][1][0], " ")
+                self.assertFalse(any(s.endswith(bg) for _, s in cells[credit]))
+
+    def test_AGENTS_627_S5_width_does_not_change(self):
+        for name, i, st, _ in self.selections():
+            for cols in (54, 94, 118):
+                for mode in ("24bit", "256", "none"):
+                    with self.subTest(view=name, row=i, cols=cols, mode=mode):
+                        lines = [re.sub(r"\x1b\[[\d;]*m", "", ui.ansi(l, mode))
+                                 for l in ui.frame(st, self.s, cols, 30)]
+                        self.assertFrame(lines, cols)
+
+    def test_AGENTS_627_S6_no_color(self):
+        mode = ui.colour_mode({"NO_COLOR": "1", "COLORTERM": "truecolor"})
+        for cols in (54, 94, 118):
+            with self.subTest(cols=cols):
+                cells, ys = self.drawn(ui.new_state(), cols, mode)
+                self.assertEqual([cells[y][1][0] for y in ys], ["▸", "│"])
+                for y in ys:  # reset and bold only
+                    self.assertLessEqual({s for _, s in cells[y]}, {"0", "0;1"})
+                self.assertIn("0;1;7", {s for _, s in cells[-1]})  # the breadcrumb stays reversed
+
     def test_AGENTS_600_colours(self):
         self.assertEqual(ui.colour_mode({"NO_COLOR": "1", "COLORTERM": "truecolor"}), "none")
         self.assertEqual(ui.colour_mode({"COLORTERM": "24bit"}), "24bit")
         self.assertEqual(ui.colour_mode({}), "256")
         self.assertEqual(ui.sgr("white bold @sel", "24bit"),
-                         "\x1b[0;1;38;2;255;255;255;48;2;38;79;120m")
+                         "\x1b[0;1;38;2;255;255;255;48;2;22;29;43m")
         self.assertEqual(ui.sgr("coral", "256"), "\x1b[0;38;5;173;48;5;233m")
         self.assertNotRegex(ui.sgr("white @sel", "none"), r"[34]8;")
 
