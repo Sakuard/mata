@@ -2,7 +2,8 @@
 
 Pure part: new_state(), on_key(state, key, snap) -> (state, action) and
 frame(state, snap, cols, rows) -> lines. A line is a list of (text, style) segments; a style is
-"<colour> [bold] [@<background>]" with names from COLOURS.
+"<colour> [bold] [@<background>]" with names from COLOURS. A name from MARKS in the style makes
+ansi() draw the selection marker in place of the blank first cell of a selected row.
 Terminal part: ansi(), parse_keys(), Loader and run().
 """
 import copy
@@ -28,8 +29,9 @@ COLOURS = {  # name: (24-bit RGB, 256-colour fallback)
     "coral": ((229, 122, 85), 173), "amber": ((234, 177, 84), 215),
     "teal": ((56, 201, 168), 43), "blue": ((97, 175, 239), 75),
     "violet": ((198, 120, 221), 176), "green": ((152, 195, 121), 114),
-    "sel": ((38, 79, 120), 24), "crumb": ((27, 58, 75), 23), "crumbfg": ((126, 227, 242), 123),
+    "sel": ((22, 29, 43), 234), "crumb": ((27, 58, 75), 23), "crumbfg": ((126, 227, 242), 123),
     "prompt": ((18, 24, 38), 234)}
+MARKS = {"mark1": ("▌", "▸"), "mark2": ("▌", "│")}  # first / next line: (colour, NO_COLOR)
 # agent key: (AGENT, VENDOR, header label, colour of the agent and its 5h bar, 7d bar colour)
 AGENTS = {"cc": ("Claude-Code", "Anthropic", "claude", "coral", "amber"),
           "cx": ("Codex", "OpenAI", "codex", "teal", "teal"),
@@ -622,7 +624,7 @@ def usage_view(items, cols):
                            "green")])
         if i < len(items) - 1:
             extra.append([])
-        blocks.append((lines, extra))
+        blocks.append((lines, extra, first))
     return head, blocks
 
 
@@ -637,7 +639,7 @@ def models_view(items, cols, sort):
             cells = [(agent_name(x["agent"]), agent_colour(x["agent"], x["provider"]) + " bold"),
                      (x["provider"], "dim")] + cells + [
                 ("-" if x["share"] is None else "%.1f%%" % x["share"], "dim")]
-        blocks.append(([table_row(c, cells)], []))
+        blocks.append(([table_row(c, cells)], [], model_colour(x["model"], x["provider"])))
     return table_head(c, sort), blocks
 
 
@@ -650,7 +652,7 @@ def tickets_view(items, cols, sort):
             cells += [(x["top"]["model"], model_colour(x["top"]["model"], x["top"]["provider"])),
                       (token_text(x["tokens"], 9), "dim")]
         cells.append((usd_text(x["usd"], 9), usd_style(x["usd"], "amber bold")))
-        blocks.append(([table_row(c, cells)], []))
+        blocks.append(([table_row(c, cells)], [], "cyan"))
     return table_head(c, sort), blocks
 
 
@@ -675,7 +677,7 @@ def groups_view(items, cols, sort, snap):
                      (run_time(snap, x["last_at"]), "dim")] + cells
         else:
             cells = [name, runs] + cells
-        blocks.append(([table_row(c, cells)], []))
+        blocks.append(([table_row(c, cells)], [], name[1]))
     return table_head(c, sort), blocks
 
 
@@ -690,7 +692,7 @@ def runs_view(items, cols, sort, snap):
             cells = [(run_time(snap, x["last_at"]), "dim"),
                      (agent_name(x["agent"]), agent_colour(x["agent"], x["provider"]) + " bold")
                      ] + cells
-        blocks.append(([table_row(c, cells)], []))
+        blocks.append(([table_row(c, cells)], [], model_colour(x["model"], x["provider"])))
     return table_head(c, sort), blocks
 
 
@@ -781,20 +783,20 @@ def text_lines(state, snap, v, cols):
 
 
 def body_lines(state, snap, cols, room):
-    """(title, table header or None, [(line, selected)]) with at most room body lines."""
+    """(title, table header or None, [(line, marker style or "")]), at most room body lines."""
     v = state["stack"][-1]
     items = view_items(state, snap, v)
     title = view_title(state, v, len(items), len(all_items(state, snap, v)), cols)
     if v["view"] in ("help", "describe"):
         lines = text_lines(state, snap, v, cols)
         top = min(v["idx"], max(0, len(lines) - room))
-        return title, None, [(l, False) for l in lines[top:top + room]]
+        return title, None, [(l, "") for l in lines[top:top + room]]
     note = []
     if v["view"] == "models":
         n = unpriced_tokens(snap, state["period"])
         if n:  # stays below the rows, which scroll in the room that is left
             note = [([(" + %s tokens have no price, not in total" % token_text(n, 6), "amber")],
-                     False)]
+                     "")]
             room -= 1
     if v["view"] == "usage":
         head, blocks = usage_view(items, cols)
@@ -808,21 +810,23 @@ def body_lines(state, snap, cols, room):
         head, blocks = runs_view(items, cols, state["sort"], snap)
     if not blocks:
         msg = "loading…" if snap is None else "no match" if v["filter"] else "no data"
-        return title, head, [([(" " + msg, "dim")], False)] + note
+        return title, head, [([(" " + msg, "dim")], "")] + note
     sel, lines, at = selected(v, items), [], (0, 0)
-    for i, (rows, extra) in enumerate(blocks):
+    for i, (rows, extra, accent) in enumerate(blocks):
         if i == sel:
             at = (len(lines), len(lines) + len(rows))
-        lines += [(l, i == sel) for l in rows] + [(l, False) for l in extra]
+        lines += [(l, "%s mark%d" % (accent, min(n, 2)) if i == sel else "")
+                  for n, l in enumerate(rows, 1)] + [(l, "") for l in extra]
     # Scroll position follows from the selection alone: keep it near the middle.
     top = max(0, min((at[0] + at[1] - room) // 2, len(lines) - room))
     return title, head, lines[top:top + room] + note
 
 
-def framed(line, cols, is_sel=False):
+def framed(line, cols, mark=""):
+    """mark: marker style of a selected row, whose first segment is one blank cell."""
     line = fit_line(line, cols - 2)
-    if is_sel:
-        line = [(t, "white bold @sel" if "bold" in s else "white @sel") for t, s in line]
+    if mark:
+        line = [(t, s + " @sel") for t, s in [(" ", mark)] + line[1:]]
     return [("│", "border")] + line + [("│", "border")]
 
 
@@ -833,14 +837,14 @@ def frame(state, snap, cols, rows, host="", fill=True):
     room = body_room(state["stack"][-1], rows)
     title, head, body = body_lines(state, snap, cols, room)
     if fill:
-        body = body + [([], False)] * (room - len(body))
+        body = body + [([], "")] * (room - len(body))
     title = " %s " % trunc(clean(title), cols - 6)
     out = header(state, snap, cols, host) + [prompt_line(state, cols)]
     out.append([("╭──", "border"), (title, "cyan bold"),
                 ("─" * (cols - 4 - width(title)) + "╮", "border")])
     if head:
         out.append(framed(head, cols))
-    out += [framed(l, cols, s) for l, s in body]
+    out += [framed(l, cols, mark) for l, mark in body]
     out.append([("╰" + "─" * (cols - 2) + "╯", "border")])
     out += [[]] * (rows >= 20) + [crumbs(state, cols)]
     return [fit_line(l, cols) for l in out]
@@ -872,8 +876,8 @@ def sgr(style, mode):
     parts = style.split()
     fg, bg = parts[0], next((p[1:] for p in parts if p[0] == "@"), "bg")
     codes = ["0"] + ["1"] * ("bold" in parts)
-    if mode == "none":  # attributes are not colours: the selection must stay visible
-        codes += ["7"] * (bg in ("sel", "border"))
+    if mode == "none":  # attributes are not colours: the active breadcrumb stays reversed
+        codes += ["7"] * (bg == "border")
     else:
         for n, name in ((38, fg), (48, bg)):
             rgb, idx = COLOURS[name]
@@ -882,7 +886,12 @@ def sgr(style, mode):
 
 
 def ansi(line, mode):
-    return "".join(sgr(s, mode) + t for t, s in line if t) + "\x1b[0m"
+    out = ""
+    for t, s in line:
+        mark = next((MARKS[p] for p in s.split() if p in MARKS), None)
+        if t:
+            out += sgr(s, mode) + (mark[mode == "none"] if mark else t)
+    return out + "\x1b[0m"
 
 
 KEYS = {"\r": "enter", "\n": "enter", "\t": "tab", "\x7f": "backspace", "\x08": "backspace",
